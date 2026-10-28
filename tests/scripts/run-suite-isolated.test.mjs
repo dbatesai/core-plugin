@@ -70,6 +70,38 @@ test('the home-env fixture refuses before any write when HOME or USERPROFILE is 
   });
 });
 
+// The spawned process runs the same guard. Under the runner the test process passes it; a preload, keyed to the
+// fixture's own spawned source, then points that one process's HOME and USERPROFILE at a second sentinel, so only
+// the spawned process's guard can refuse. The fixture has no switch for this.
+test('the process the home-env fixture spawns refuses on its own when only its HOME is not the disposable home', { skip }, () => {
+  withOuterHome((outer) => {
+    const childHome = realpathSync(mkdtempSync(join(tmpdir(), 'core-runner-child-home-')));
+    try {
+      // Keyed to the source after -e, not any argument: the test runner can pass this preload's own text on in execArgv.
+      const preload = `const a = process.execArgv; const i = a.indexOf('-e'); if (i >= 0 && String(a[i + 1]).includes("guardThenWrite('child'")) { process.env.HOME = ${JSON.stringify(childHome)}; process.env.USERPROFILE = ${JSON.stringify(childHome)}; }`;
+      const r = run(FIX('home-env'), { HOME: outer, USERPROFILE: outer, NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}` });
+      assert.deepEqual(readdirSync(childHome), [], 'nothing was written through the spawned process\'s home');
+      assert.deepEqual(readdirSync(outer), [], 'nothing was written through the home the runner started from');
+      assert.notEqual(r.status, 0, r.stdout + r.stderr);
+      assert.match(r.stdout + r.stderr, /home-env control \(child\): refused before any write: HOME is /);
+      assert.doesNotMatch(r.stdout + r.stderr, /\(test\): refused/, 'the test process passed its own guard');
+    } finally { rmSync(childHome, { recursive: true, force: true }); }
+  });
+});
+
+// CORE_TEST_ACCOUNT_HOME must be a folder the runner made. A sentinel whose name does not match the runner's
+// disposable-home pattern, named by all three variables, is refused before any write.
+test('the home-env fixture refuses a CORE_TEST_ACCOUNT_HOME the runner did not make, even when HOME and USERPROFILE agree with it', { skip }, () => {
+  withOuterHome((outer) => {
+    assert.equal(isRunnerHome(outer), false, 'the sentinel does not pass for a runner home');
+    const r = spawnSync(process.execPath, ['--test', FIX('home-env')], { cwd: ROOT, encoding: 'utf8',
+      env: { ...process.env, NODE_OPTIONS: '', NODE_TEST_CONTEXT: undefined, CORE_TEST_ACCOUNT_HOME: outer, HOME: outer, USERPROFILE: outer } });
+    assert.deepEqual(readdirSync(outer), [], 'nothing in the sentinel');
+    assert.notEqual(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout + r.stderr, /home-env control \(test\): refused before any write: CORE_TEST_ACCOUNT_HOME \(.*\) is not a disposable home the runner made/);
+  });
+});
+
 // Source-level guards for two Windows-only defects; the behavioral proof is a run of the runner on Windows.
 test('the control probes import the preload as a file URL, and a failed control unwinds through finally', () => {
   const src = readFileSync(RUNNER, 'utf8');
