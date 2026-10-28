@@ -323,6 +323,8 @@ jobs:
           tests/scripts/state-cache-custody.test.mjs tests/scripts/import-agent-notes.test.mjs
           tests/scripts/legacy-cache-import.test.mjs tests/scripts/metrics-write-contract.test.mjs
           tests/scripts/render-browse-artifact.test.mjs tests/scripts/retrieve-hook.test.mjs
+          tests/scripts/configure-project.test.mjs tests/scripts/demote-moves.test.mjs
+          tests/scripts/demote-state-narrative.test.mjs tests/scripts/enrichment-sidecar.test.mjs
 
       - name: The suite must not have written to the real account ~/.core
         shell: bash
