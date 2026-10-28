@@ -59,7 +59,10 @@ function expandTilde(p) {
 
 // Run a git command under cwd; return { stdout, ok, error }. gitSafeArgs turns off the repository's
 // file-system monitor command, hooks folder and untracked cache, and the status call also blanks its
-// filter drivers; any other setting in the repository's config still applies. Unlike the plugin's other
+// filter drivers. core.hooksPath stops hooks in a folder only, not hooks defined in config
+// (hook.<name>.command); the push, the one call here that fires a hook event, passes --no-verify, and
+// status runs with --no-optional-locks, so it never writes the index that would fire post-index-change.
+// Any other setting in the repository's config still applies. Unlike the plugin's other
 // git calls, these do not set GIT_CONFIG_NOSYSTEM: the environment is inherited as it is, so system
 // config is read and the dry-run push uses the account's credentials and transport settings.
 function gitRun(args, cwd) {
@@ -251,7 +254,9 @@ export async function probe(opts = {}) {
   // --- Proof 5: write/push capability ---
   // Try git push --dry-run. If it fails (no-op remote, auth error, etc.), mark unproven
   // with a stable enum code rather than failing hard. The probe documents the limit honestly.
-  const pushResult = gitRun(['push', '--dry-run', 'origin', 'HEAD'], repoPath);
+  // --no-verify skips the pre-push hook, both from the hooks folder and from hook.<name> settings in
+  // config, which core.hooksPath does not reach; the probe checks push access only, so no hook needs to run.
+  const pushResult = gitRun(['push', '--dry-run', '--no-verify', 'origin', 'HEAD'], repoPath);
   if (pushResult.ok) {
     evidence.push({
       source: 'git-push-dry-run',

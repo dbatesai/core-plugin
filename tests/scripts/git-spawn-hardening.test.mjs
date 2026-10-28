@@ -1,7 +1,8 @@
 // A repository's own .git/config can name programs for git to run: core.fsmonitor names a
 // command git starts whenever it reads the index, hooks run on push, and a filter driver runs when
 // status hashes a worktree file. CORE asks git about project folders it does not own, so every git
-// spawn turns off the monitor and hooks, and each status call blanks the filter drivers. Each fixture repository
+// spawn turns off the monitor and the hooks folder, the push skips its hooks (including hooks defined
+// in config, which the hooks folder setting does not reach), and each status call blanks the filter drivers. Each fixture repository
 // here names a program that leaves a marker file in the test's temp folder; the CORE function
 // must answer as before and the marker must never appear.
 import { test } from 'node:test';
@@ -275,6 +276,73 @@ test('a filter driver name holding = stops the status call instead of being writ
     const row = await probe({ filesRepo: f.repo });
     assert.equal(existsSync(f.marker), false, 'no filter ran');
     assert.match(row.evidence.find((e) => e.source === 'git-status').value.error, /cannot be passed to git -c/, 'the probe reports status as unread');
+  } finally { f.cleanup(); }
+});
+
+// Git 2.54 and newer also run hooks defined in config (`hook.<name>.event` plus `hook.<name>.command`),
+// which core.hooksPath does not reach. Of the plugin's git calls, only the probe's dry-run push fires a
+// hook event (pre-push); status runs with --no-optional-locks, so it never writes the index and never
+// fires post-index-change.
+const GIT_VERSION = execFileSync('git', ['version'], { encoding: 'utf8' }).trim();
+const versionParts = /git version (\d+)\.(\d+)/.exec(GIT_VERSION);
+const CONFIG_HOOKS = versionParts && (Number(versionParts[1]) > 2 || (Number(versionParts[1]) === 2 && Number(versionParts[2]) >= 54));
+const SKIP_CONFIG_HOOK = SKIP || (CONFIG_HOOKS ? false : `hooks defined in config need git 2.54 or newer; found "${GIT_VERSION}"`);
+
+/** A temp folder holding `repo/` with one commit and a bare `origin.git` it pushes to. */
+function hookRepo() {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'git-spawn-config-hook-')));
+  const repo = join(base, 'repo');
+  const remote = join(base, 'origin.git');
+  mkdirSync(repo);
+  git(repo, 'init', '-q');
+  writeFileSync(join(repo, 'a.txt'), 'same\n');
+  git(repo, 'add', '--', 'a.txt');
+  git(repo, 'commit', '-qm', 'fixture');
+  execFileSync('git', ['init', '-q', '--bare', remote], { stdio: 'ignore' });
+  git(repo, 'remote', 'add', 'origin', remote);
+  return { base, repo, remote, cleanup: () => rmSync(base, { recursive: true, force: true }) };
+}
+
+/** Defines a hook in the repository's config for `event` that writes `marker` and then fails. */
+function plantConfigHook(repo, event, marker) {
+  git(repo, 'config', 'set', '--append', 'hook.planted.event', event);
+  git(repo, 'config', 'set', 'hook.planted.command', `: > '${marker}'; exit 1`);
+}
+
+test('the collab files probe passes without running a pre-push hook defined in the repository\'s config', { skip: SKIP_CONFIG_HOOK }, async () => {
+  const f = hookRepo();
+  try {
+    const marker = join(f.base, 'config-pre-push-ran');
+    plantConfigHook(f.repo, 'pre-push', marker);
+    // Control: the planted hook is live, and the hooks-folder setting alone does not stop it.
+    assert.throws(() => git(f.repo, '-c', 'core.hooksPath=/dev/null', 'push', '--dry-run', 'origin', 'HEAD'));
+    assert.ok(existsSync(marker), 'fixture control: a dry-run push runs the hook defined in config');
+    rmSync(marker);
+    const row = await probe({ filesRepo: f.repo, expectedRemote: f.remote });
+    assert.equal(existsSync(marker), false, 'the pre-push hook defined in config did not run');
+    assert.equal(row.evidence.find((e) => e.source === 'git-push-dry-run').value.ok, true, 'the dry-run push still succeeds');
+    assert.equal(row.identity_status, 'PASS');
+  } finally { f.cleanup(); }
+});
+
+test('pluginTreeDirty and the collab files probe read status without firing a post-index-change hook defined in config', { skip: SKIP_CONFIG_HOOK }, async () => {
+  const f = hookRepo();
+  try {
+    const marker = join(f.base, 'config-post-index-change-ran');
+    plantConfigHook(f.repo, 'post-index-change', marker);
+    const touch = () => { const moved = new Date(Date.now() - 3600_000); utimesSync(join(f.repo, 'a.txt'), moved, moved); };
+    // Control: a status that may take the index lock writes the refreshed index and fires the hook.
+    touch();
+    git(f.repo, '-c', 'core.hooksPath=/dev/null', 'status', '--porcelain');
+    assert.ok(existsSync(marker), 'fixture control: a status that writes the index runs the hook defined in config');
+    rmSync(marker);
+    touch();
+    assert.equal(pluginTreeDirty(f.repo, f.repo), false, 'a clean tree with a touched file reads clean');
+    assert.equal(existsSync(marker), false, 'the post-index-change hook did not run from pluginTreeDirty');
+    touch();
+    const row = await probe({ filesRepo: f.repo, expectedRemote: f.remote });
+    assert.equal(existsSync(marker), false, 'the post-index-change hook did not run from the probe');
+    assert.deepEqual(row.evidence.find((e) => e.source === 'git-status').value, { parseable: true, uncommitted_count: 0 }, 'status still reads');
   } finally { f.cleanup(); }
 });
 

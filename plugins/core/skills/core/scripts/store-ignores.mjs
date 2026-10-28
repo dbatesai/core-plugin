@@ -58,9 +58,12 @@ const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 /**
  * Arguments for a git spawn, led by three settings that override the repository's own config: no
  * file-system monitor command (core.fsmonitor), no hooks folder (core.hooksPath), and no untracked
- * cache (core.untrackedCache). Every git spawn in the plugin builds its arguments here; a call that
- * compares worktree files with the index also takes gitFilterOffArgs. Any other setting in the
- * repository's config still applies.
+ * cache (core.untrackedCache). core.hooksPath stops hooks kept as files only; hooks defined in config
+ * (hook.<name>.event and hook.<name>.command) still run, so a call that fires a hook event turns them
+ * off itself: the collab files probe's dry-run push passes --no-verify. The other calls fire no hook
+ * event; each status call runs with --no-optional-locks, so it never writes the index. Every git spawn
+ * in the plugin builds its arguments here; a call that compares worktree files with the index also
+ * takes gitFilterOffArgs. Any other setting in the repository's config still applies.
  */
 export const gitSafeArgs = (args) => ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NULL_DEVICE}`, '-c', 'core.untrackedCache=false', ...args];
 /**
