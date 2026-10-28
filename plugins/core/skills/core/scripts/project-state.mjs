@@ -1301,8 +1301,16 @@ export function repointMovedState({ root, harness, coreDir = defaultCoreDir(), o
   } catch (e) {
     result.pins.push({ folder: null, status: `held: ${String(e?.code || e?.message || e)}` });
   }
+  // A migration's own marker keeps the project folder off the list while the migration writes into
+  // it; a pass made inside that migration still sees the folder, so its receipt defers like any other.
+  const receiptLocations = () => {
+    const found = locations();
+    const projectDir = join(real, STATE_DIRNAME, harness);
+    return insideMigration() && !found.some((l) => l.kind === 'project') && existsSync(join(projectDir, MIGRATING_MARKER))
+      ? [{ kind: 'project', dir: projectDir }, ...found] : found;
+  };
   try {
-    for (const { kind, dir } of locations()) {
+    for (const { kind, dir } of receiptLocations()) {
       if (kind === 'project') result.receipts.push(insideMigration() ? { folder: dir, status: 'deferred-in-migration' } : carryMovedReceipt({ real, harness, dir, olds, coreDir }));
     }
   } catch (e) {

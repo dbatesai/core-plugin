@@ -777,7 +777,7 @@ function fullMigration({ root, harness, coreDir, table, now, seen, onEvent }) {
       if (live) {
         const legacy = readJson(join(coreDir, 'workspaces', live.workspace_id, 'workspace.json'), {});
         const { workspace_id: _id, path: _path, project_path: _pp, ...kept } = legacy && typeof legacy === 'object' ? legacy : {};
-        updateManifest({ root: real, harness, coreDir, fields: { ...kept, ...carry, project_id: live.workspace_id, harness, migrated_from: live.workspace_id } });
+        updateManifest({ root: real, harness, coreDir, fields: { ...kept, ...carry, project_id: live.workspace_id, harness, migrated_from: live.workspace_id }, onEvent });
       }
 
       writeSignedFile({ dir: durable.dir, name: RECEIPT, coreDir, body: JSON.stringify({
