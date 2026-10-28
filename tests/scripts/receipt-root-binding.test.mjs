@@ -472,7 +472,7 @@ test('a carry that fails reading the original receipt pair after the signed read
   } finally { s.cleanup(); }
 });
 
-test('a signed receipt with an empty file list, copied into another project, is refused and imports nothing', { todo: 'receipt root binding' }, () => {
+test('a signed receipt with an empty file list, copied into another project, is refused and imports nothing', () => {
   const s = sandbox();
   try {
     const a = s.mk('Projects', 'A');
@@ -506,6 +506,128 @@ test('a signed receipt with an empty file list, copied into another project, is 
     const elsewhere = readdirSync(s.coreDir).filter((n) => n !== 'workspaces').flatMap((n) => filesUnder(join(s.coreDir, n)));
     const leaked = filesUnder(b).concat(elsewhere).filter((f) => readFileSync(f, 'utf8').includes('SENTINEL-A'));
     assert.deepEqual(leaked, [], 'nothing from A\'s legacy workspace reaches B');
-    assert.ok(['receipt-unverified', 'not-migrated'].includes(drift.status), `a receipt from another project is refused, got ${drift.status}`);
+    assert.equal(drift.status, 'receipt-unverified', `a receipt from another project is refused, got ${drift.status}`);
+    assert.equal(drift.problems[0], `receipt was written for another folder: ${a}`);
+  } finally { s.cleanup(); }
+});
+
+/**
+ * Project A migrated for real from a legacy workspace holding `notes.md`, so its signed receipt lists
+ * that file. Project B registered, touched and given a legacy workspace of its own, so `--apply` on B
+ * reaches its receipt check. Returns the paths and the table both migrations use.
+ */
+function twoProjectsAMigrated(s) {
+  const a = s.mk('Projects', 'A');
+  const b = s.mk('Projects', 'B');
+  const table = { version: 1, entries: { 'legacy-a': { harness: H, evidence: 'fixture' }, 'legacy-b': { harness: H, evidence: 'fixture' } } };
+  writeFileSync(join(s.coreDir, 'index.json'), JSON.stringify([
+    legacyWorkspace(s, 'legacy-a', { path: a, files: { 'notes.md': 'SENTINEL-A notes\n' } }),
+    legacyWorkspace(s, 'legacy-b', { path: b, files: { 'notes.md': 'b notes\n' } }),
+  ], null, 2));
+  writeFileSync(join(s.coreDir, 'migrate-harness-table.json'), JSON.stringify(table));
+  registerProject(s.coreDir, a);
+  assert.equal(applyMigration({ root: a, harness: H, coreDir: s.coreDir, table }).status, 'migrated');
+  const aState = join(a, '_core', H);
+  const receipt = JSON.parse(readFileSync(join(aState, RECEIPT), 'utf8'));
+  assert.equal(receipt.root, a, 'fixture: A\'s receipt names A');
+  assert.ok(receipt.files.some((f) => f.to === join(aState, 'notes.md')), 'fixture: A\'s receipt lists a file');
+  registerProject(s.coreDir, b);
+  touchProject(s.coreDir, { root: b, harness: H });
+  const bState = join(b, '_core', H);
+  assert.equal(existsSync(join(bState, RECEIPT)), false, 'fixture: B was never migrated');
+  const copyReceipt = () => {
+    copyFileSync(join(aState, RECEIPT), join(bState, RECEIPT));
+    copyFileSync(join(aState, `${RECEIPT}.mac`), join(bState, `${RECEIPT}.mac`));
+  };
+  return { a, b, aState, bState, table, copyReceipt };
+}
+
+test('a signed receipt that lists files, copied into another project, is refused by apply and by drift check, and names the other root', () => {
+  const s = sandbox();
+  try {
+    const t = twoProjectsAMigrated(s);
+    t.copyReceipt();
+    assert.notEqual(readSignedFileAt({ dir: t.bState, name: RECEIPT, coreDir: s.coreDir }), null, 'fixture: the copied pair verifies as a signature');
+
+    const apply = applyMigration({ root: t.b, harness: H, coreDir: s.coreDir, table: t.table });
+    process.stdout.write(`# --apply on B with A's copied receipt: ${JSON.stringify(apply)}\n`);
+    assert.equal(apply.status, 'receipt-unverified');
+    assert.equal(apply.problems[0], `receipt was written for another folder: ${t.a}`);
+
+    const drift = checkLegacyDrift({ root: t.b, harness: H, coreDir: s.coreDir });
+    process.stdout.write(`# --drift-check on B with A's copied receipt: ${JSON.stringify(drift)}\n`);
+    assert.equal(drift.status, 'receipt-unverified');
+    assert.equal(drift.problems[0], `receipt was written for another folder: ${t.a}`);
+  } finally { s.cleanup(); }
+});
+
+test('a signed receipt with no root is refused', () => {
+  const s = sandbox();
+  try {
+    const p = s.mk('Projects', 'P');
+    registerProject(s.coreDir, p);
+    touchProject(s.coreDir, { root: p, harness: H });
+    const state = join(p, '_core', H);
+    writeFileSync(join(state, 'notes.md'), 'n\n');
+    const body = JSON.stringify({ complete: true, migrated_at: '2026-10-01T00:00:00.000Z', harness: H, live: 'legacy', superseded: [],
+      files: [{ from: join(s.coreDir, 'workspaces', 'legacy', 'notes.md'), to: join(state, 'notes.md'), sha256: '0'.repeat(64), length: 2 }] }, null, 2) + '\n';
+    writeSignedFile({ dir: state, name: RECEIPT, body, coreDir: s.coreDir });
+    assert.notEqual(readSignedFileAt({ dir: state, name: RECEIPT, coreDir: s.coreDir }), null, 'fixture: the receipt verifies as a signature');
+
+    const drift = checkLegacyDrift({ root: p, harness: H, coreDir: s.coreDir });
+    process.stdout.write(`# --drift-check with a rootless receipt: ${JSON.stringify(drift)}\n`);
+    assert.equal(drift.status, 'receipt-unverified');
+    assert.deepEqual(drift.problems, ['receipt names no root']);
+  } finally { s.cleanup(); }
+});
+
+test('a receipt copied in alone beside the target\'s own verified stamp, its source project deleted, is refused and nothing is imported', () => {
+  const s = sandbox();
+  try {
+    const t = twoProjectsAMigrated(s);
+    t.copyReceipt();
+    rmSync(t.a, { recursive: true, force: true });
+    const aLegacy = join(s.coreDir, 'workspaces', 'legacy-a');
+    writeFileSync(join(aLegacy, 'capability-history.jsonl'), '{"row":"SENTINEL-A"}\n');
+    const pair = () => [readFileSync(join(t.bState, RECEIPT), 'utf8'), readFileSync(join(t.bState, `${RECEIPT}.mac`), 'utf8')];
+    const before = pair();
+
+    const touched = touchProject(s.coreDir, { root: t.b, harness: H });
+    assert.equal(touched.events.some((e) => e.kind === 'state-moved'), false, 'B\'s stamp names B: no move is read');
+    assert.deepEqual(pair(), before, 'the copied receipt is not carried');
+
+    const drift = checkLegacyDrift({ root: t.b, harness: H, coreDir: s.coreDir });
+    process.stdout.write(`# --drift-check on B, A deleted: ${JSON.stringify(drift)}\n`);
+    assert.equal(drift.status, 'receipt-unverified');
+    assert.equal(drift.problems[0], `receipt was written for another folder: ${t.a}`);
+    const apply = applyMigration({ root: t.b, harness: H, coreDir: s.coreDir, table: t.table });
+    assert.equal(apply.status, 'receipt-unverified');
+    assert.equal(apply.problems[0], `receipt was written for another folder: ${t.a}`);
+
+    const elsewhere = readdirSync(s.coreDir).filter((n) => n !== 'workspaces').flatMap((n) => filesUnder(join(s.coreDir, n)));
+    const leaked = filesUnder(t.b).concat(elsewhere).filter((f) => readFileSync(f, 'utf8').includes('SENTINEL-A'));
+    assert.deepEqual(leaked, [], 'nothing from A\'s legacy workspace reaches B');
+  } finally { s.cleanup(); }
+});
+
+test('a project moved without its receipt carried (stamp naming the new folder, receipt naming the old) stays receipt-unverified and names the old root', () => {
+  const s = sandbox();
+  try {
+    // The shape on disk after a move by a build that re-stamped the project but did not carry the receipt.
+    const old = join(s.base, 'Projects', 'Old');
+    const now = s.mk('Projects', 'New');
+    registerProject(s.coreDir, now);
+    touchProject(s.coreDir, { root: now, harness: H });
+    const state = join(now, '_core', H);
+    writeFileSync(join(state, 'notes.md'), 'n\n');
+    const body = JSON.stringify({ complete: true, migrated_at: '2026-10-01T00:00:00.000Z', harness: H, root: old, live: 'legacy', superseded: [],
+      files: [{ from: join(s.coreDir, 'workspaces', 'legacy', 'notes.md'), to: join(old, '_core', H, 'notes.md'), sha256: '0'.repeat(64), length: 2 }] }, null, 2) + '\n';
+    writeSignedFile({ dir: state, name: RECEIPT, body, coreDir: s.coreDir });
+    assert.equal(existsSync(old), false, 'fixture: the old folder is gone');
+
+    const drift = checkLegacyDrift({ root: now, harness: H, coreDir: s.coreDir });
+    process.stdout.write(`# --drift-check, receipt naming the old root: ${JSON.stringify(drift)}\n`);
+    assert.equal(drift.status, 'receipt-unverified');
+    assert.ok(drift.problems.some((p) => p.includes(old)), `a problem names the old root: ${JSON.stringify(drift.problems)}`);
   } finally { s.cleanup(); }
 });

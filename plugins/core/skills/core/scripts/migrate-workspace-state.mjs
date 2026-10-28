@@ -399,8 +399,11 @@ function copyTree(src, dest, recorded, stateDirs) {
  * A receipt is only a claim. `complete: true` says nothing about whether the files it
  * lists are there, and a destination it names is only safe to write to if it lies inside
  * this project's own state. So it is trusted only when this install signed it (a forged,
- * copied or git-tracked receipt reads as unsigned), every destination resolves inside the
- * state, and every listed file exists. Files are checked by existence, not hash: the
+ * copied or git-tracked receipt reads as unsigned), it names this project's folder as its
+ * `root`, every destination resolves inside the state, and every listed file exists. The root
+ * is compared canonically on both sides, so the same folder respelled by letter case on a
+ * case-insensitive disk matches; a receipt with no root, or one written for another folder,
+ * is refused even when it lists no files. Files are checked by existence, not hash: the
  * project's copies legitimately change after migration. Returns { ok, receipt, problems }.
  */
 function verifiedReceipt({ root, harness, coreDir, stateDirs }) {
@@ -410,11 +413,13 @@ function verifiedReceipt({ root, harness, coreDir, stateDirs }) {
   try { receipt = JSON.parse(raw); } catch { return { ok: false, problems: ['receipt is not valid JSON'] }; }
   if (!receipt || receipt.complete !== true) return { ok: false, receipt, problems: ['receipt does not say complete'] };
   if (!Array.isArray(receipt.files)) return { ok: false, receipt, problems: ['receipt has no file list'] };
+  const problems = [];
+  if (typeof receipt.root !== 'string') problems.push('receipt names no root');
+  else if (canonical(receipt.root) !== canonical(root)) problems.push(`receipt was written for another folder: ${receipt.root}`);
   // A receipt written before the state folder took its visible name lists destinations under the
   // older name; they are read as the same files in the renamed folder.
   const older = join(root, LEGACY_STATE_DIRNAME) + sep;
   receipt.files = receipt.files.map((f) => (f && typeof f.to === 'string' && f.to.startsWith(older) ? { ...f, to: join(root, STATE_DIRNAME, f.to.slice(older.length)) } : f));
-  const problems = [];
   for (const f of receipt.files) {
     if (!f || typeof f.to !== 'string') { problems.push('a receipt entry has no destination'); continue; }
     if (!stateDirs.some((d) => containedPath(d, f.to))) { problems.push(`destination outside this project's state: ${f.to}`); continue; }
