@@ -360,12 +360,16 @@ test('gitFilterOffArgs throws when git cannot read the config', () => {
 // planted program ran; what tells a skipped command from a hardened one is GIT_TRACE, which names each
 // git command the probe started.
 
-/** Runs the probe with GIT_TRACE writing to a fresh file; returns the row and each git command started. */
-async function tracedProbe(base, opts) {
+/**
+ * Runs the probe with GIT_TRACE writing to a fresh file; returns the row and each git command started.
+ * `env` sets the probe's expected-remote variable for this call only; it is unset otherwise.
+ */
+async function tracedProbe(base, opts, env = {}) {
   const trace = join(base, `git-trace-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`);
   const keys = ['GIT_TRACE', 'CORE_COLLAB_FILES_EXPECTED_REMOTE'];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   delete process.env.CORE_COLLAB_FILES_EXPECTED_REMOTE;
+  if (env.CORE_COLLAB_FILES_EXPECTED_REMOTE !== undefined) process.env.CORE_COLLAB_FILES_EXPECTED_REMOTE = env.CORE_COLLAB_FILES_EXPECTED_REMOTE;
   process.env.GIT_TRACE = trace;
   try {
     const row = await probe(opts);
@@ -471,5 +475,48 @@ test('the collab files probe still runs the dry-run push when origin is the decl
     assert.deepEqual(started.filter((c) => c !== 'receive-pack' && c !== 'config'), ['rev-parse', 'status', 'remote', 'push'], `git started: ${JSON.stringify(started)}`);
     assert.equal(row.evidence.find((e) => e.source === 'git-push-dry-run').value.ok, true);
     assert.equal(row.identity_status, 'PASS');
+  } finally { f.cleanup(); }
+});
+
+test('the collab files probe runs no git command after a rev-parse that fails, and reports UNKNOWN', { skip: SKIP }, async () => {
+  const f = hookRepo();
+  try {
+    const hooks = plantPushHooks(f);
+    // A folder whose .git names a repository that is not there: git cannot read its root.
+    const broken = join(f.base, 'broken');
+    mkdirSync(broken);
+    writeFileSync(join(broken, '.git'), `gitdir: ${join(f.base, 'missing-repository')}\n`);
+    const { row, started } = await tracedProbe(f.base, { filesRepo: broken, expectedRemote: f.remote });
+    assert.deepEqual(started, ['rev-parse'], `only rev-parse ran; git started: ${JSON.stringify(started)}`);
+    assert.equal(row.identity_status, 'UNKNOWN');
+    const rootEv = row.evidence.find((e) => e.source === 'git-repo-root');
+    assert.ok(rootEv?.value.error, `the failed read is recorded: ${JSON.stringify(rootEv)}`);
+    assert.match(rootEv.value.note, /not attempted/);
+    assert.equal(rootEv.weight, 'conflicting');
+    for (const source of ['git-status', 'git-remote', 'git-push-dry-run']) {
+      assert.equal(row.evidence.find((e) => e.source === source), undefined, `no ${source} evidence`);
+    }
+    for (const h of hooks) assert.equal(existsSync(h), false, `${h} did not run`);
+  } finally { f.cleanup(); }
+});
+
+test('the collab files probe does not push when origin is not the destination declared in the environment', { skip: SKIP }, async () => {
+  const f = hookRepo();
+  try {
+    const hooks = plantPushHooks(f);
+    const declared = 'git@example.com:someone/else.git';
+    const { row, started } = await tracedProbe(f.base, { filesRepo: f.repo }, { CORE_COLLAB_FILES_EXPECTED_REMOTE: declared });
+    assert.equal(process.env.CORE_COLLAB_FILES_EXPECTED_REMOTE, undefined, 'the variable is unset again after the call');
+    assert.ok(started.includes('remote'), `the remote was read; git started: ${JSON.stringify(started)}`);
+    assert.equal(started.includes('push'), false, `no push ran; git started: ${JSON.stringify(started)}`);
+    assert.equal(row.identity_status, 'DEGRADED');
+    const remoteEv = row.evidence.find((e) => e.source === 'git-remote');
+    assert.deepEqual([remoteEv.value.matches, remoteEv.value.expected], [false, declared], 'the declared destination came from the environment');
+    assert.equal(remoteEv.value.unverified_code, undefined, 'not reported as undeclared');
+    const pushEv = row.evidence.find((e) => e.source === 'git-push-dry-run');
+    assert.equal(pushEv.value.attempted, false, `push is recorded as not attempted: ${JSON.stringify(pushEv)}`);
+    assert.equal(pushEv.value.unproven_code, 'target_surface_write_unproven');
+    assert.match(pushEv.value.note, /does not match/);
+    for (const h of hooks) assert.equal(existsSync(h), false, `${h} did not run`);
   } finally { f.cleanup(); }
 });
