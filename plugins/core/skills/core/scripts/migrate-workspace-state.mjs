@@ -56,7 +56,7 @@ import { execFileSync } from 'node:child_process';
 import { atomicWriteFileSync } from './fs-atomic.mjs';
 import { isCliEntry } from './cli-entry.mjs';
 import {
-  canonical, defaultCoreDir, stateDir, updateManifest, detectStateHarness, assertHarnessName, resolveProjectRoot,
+  canonical, defaultCoreDir, stateDir, updateManifest, readManifest, readCaptureOptOuts, detectStateHarness, assertHarnessName, resolveProjectRoot,
   writeSignedFile, writePinSigned, writeHeldSigned, readSignedFile, duringMigration, MIGRATING_MARKER, metricsStorageAllowed, otherProjectsNamingFolder, registryEntryPath, markMetricsEverExternal, MIGRATION_RECEIPT,
 } from './project-state.mjs';
 import { acquireFileLock, withAcquiredFileLock } from './file-lock.mjs';
@@ -755,17 +755,24 @@ function fullMigration({ root, harness, coreDir, table, now, seen }) {
         }
       }
 
-      // The migrated manifest keeps the old workspace id as project_id (export
-      // pseudonym continuity) and the pointer's opt-outs. The root pointer is unsigned, so only its
-      // `false` values carry: it can switch capture off in signed state, never on, and an opt-out
-      // from either the pointer or the legacy manifest stands.
+      // The migrated manifest keeps the old workspace id as project_id (export pseudonym
+      // continuity). Each capture switch is decided from three inputs: the manifest already in the
+      // project (read as updateManifest reads it: verified in full, or only its opt-outs when it
+      // does not verify), the legacy manifest, and the root pointer. A `false` from any of them
+      // wins. A `true` carries only from the legacy manifest, and only when no input says false;
+      // the pointer is unsigned, so it can switch capture off, never on. With no input setting a
+      // switch, the manifest keeps what it had.
       const pointer = readJson(join(real, 'workspace.json'), {});
-      const carry = {};
-      for (const k of ['metrics_enabled', 'turn_capture']) if (pointer?.[k] === false) carry[k] = false;
       if (live) {
         const legacy = readJson(join(coreDir, 'workspaces', live.workspace_id, 'workspace.json'), {});
-        const { workspace_id: _id, path: _path, project_path: _pp, ...kept } = legacy && typeof legacy === 'object' ? legacy : {};
-        updateManifest({ root: real, harness, coreDir, fields: { ...kept, ...carry, project_id: live.workspace_id, harness, migrated_from: live.workspace_id } });
+        const { workspace_id: _id, path: _path, project_path: _pp, metrics_enabled: _me, turn_capture: _tc, ...kept } = legacy && typeof legacy === 'object' ? legacy : {};
+        const current = readManifest({ root: real, harness, coreDir }) ?? readCaptureOptOuts(join(durable.dir, 'workspace.json'));
+        const switches = {};
+        for (const k of ['metrics_enabled', 'turn_capture']) {
+          if ([current?.[k], legacy?.[k], pointer?.[k]].includes(false)) switches[k] = false;
+          else if (legacy?.[k] === true) switches[k] = true;
+        }
+        updateManifest({ root: real, harness, coreDir, fields: { ...kept, ...switches, project_id: live.workspace_id, harness, migrated_from: live.workspace_id } });
       }
 
       writeSignedFile({ dir: durable.dir, name: RECEIPT, coreDir, body: JSON.stringify({
