@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs';
+import fs, { cpSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -101,6 +102,45 @@ test('the unit-write protocol requires different-family enrichment and the gover
   assert.match(protocol, /different model family/i);
   assert.match(protocol, /enrichment-sidecar\.mjs/);
   assert.match(protocol, /Never copy the authored body or hidden evaluation queries/i);
+});
+
+// A second writer replaces the sidecar by rename between the moment the boundary check looks the
+// name up and the moment it reads the inode. The lookup then returns the replaced copy, which has no
+// name left (nlink 0). The hook stages exactly that order with real files: it opens the sidecar,
+// renames a fresh copy over it, and returns the open copy's stats as the lookup's answer.
+test('a cache file replaced by rename while the boundary check looks it up is judged by what its name holds now, not refused as a link', (t) => {
+  const root = store();
+  const sidecar = enrichmentSidecarPath(root);
+  const realLstat = fs.lstatSync;
+  let staged = null;
+  try {
+    writeEnrichment(root, payload);
+    fs.lstatSync = function lstatDuringRename(path, ...rest) {
+      if (staged === null && String(path) === sidecar) {
+        const fd = fs.openSync(sidecar, 'r');
+        try {
+          const tmp = join(dirname(sidecar), '.enrichment-sidecar.json.tmp-staged');
+          fs.writeFileSync(tmp, fs.readFileSync(sidecar));
+          try { fs.renameSync(tmp, sidecar); } catch { fs.rmSync(tmp, { force: true }); staged = false; return realLstat.call(this, path, ...rest); }
+          staged = fs.fstatSync(fd);
+        } finally { fs.closeSync(fd); }
+        return staged;
+      }
+      return realLstat.call(this, path, ...rest);
+    };
+    syncBuiltinESMExports();
+    let written;
+    let error = null;
+    try { written = writeEnrichment(root, { ...payload, aliases: ['second pass'] }); } catch (e) { error = e; }
+    if (!staged || staged.nlink !== 0) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.equal(error, null, `the writer was refused while another writer's rename was in flight: ${error?.message}`);
+    const raw = JSON.parse(readFileSync(sidecar, 'utf8'));
+    assert.deepEqual(raw.records[written.source_sha256].aliases, ['second pass']);
+  } finally {
+    fs.lstatSync = realLstat;
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // Barrier-controlled lost-update proof. Every writer read the whole shared
