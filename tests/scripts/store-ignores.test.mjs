@@ -508,7 +508,7 @@ test('the cache folder ignore file replaced by rename right after it is first pu
 // A name whose every lookup answers with a copy that has lost its name is looked up a bounded number of
 // times, and what the last lookup returned is judged: still nlink 0, so the file is refused, never taken
 // as an ordinary file and never taken as absent.
-test('a file whose name never settles is refused after a bounded number of lookups', () => {
+test('a file whose name never settles is refused after a bounded number of lookups', (t) => {
   const root = lostNameRoot();
   const file = join(root, '_memories', 'day.jsonl');
   writeFileSync(file, '{}\n');
@@ -516,7 +516,8 @@ test('a file whose name never settles is refused after a bounded number of looku
   writeFileSync(copy, '{}\n');
   const fd = fs.openSync(copy, 'r');
   let lost;
-  try { fs.unlinkSync(copy); lost = fs.fstatSync(fd); } finally { fs.closeSync(fd); }
+  try { fs.unlinkSync(copy); lost = fs.fstatSync(fd); } catch { lost = null; } finally { fs.closeSync(fd); }
+  if (!lost || lost.nlink !== 0) { rmSync(root, { recursive: true, force: true }); t.skip('this filesystem does not leave an open copy with nlink 0 once its name is removed'); return; }
   const realLstat = fs.lstatSync;
   let lookups = 0;
   fs.lstatSync = function lstatNeverSettles(path, ...rest) {
