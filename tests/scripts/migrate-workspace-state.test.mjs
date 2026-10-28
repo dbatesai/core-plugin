@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildManifest } from '../../plugins/core/skills/core/scripts/migrate-workspace-state.mjs';
+import { stageLostName } from '../helpers/lost-name-lookup.mjs';
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '../../plugins/core/skills/core/scripts/migrate-workspace-state.mjs');
 
@@ -162,4 +163,19 @@ test('CLI --manifest --out writes the manifest and exits 0; a bad argument exits
     assert.equal(m.entries.length, 12);
     assert.throws(() => execFileSync(process.execPath, [SCRIPT, '--bogus'], { stdio: 'pipe' }), (err) => err.status === 2);
   } finally { f.cleanup(); }
+});
+
+// An older install still running rewrites a legacy workspace.json by rename. A classification whose
+// lookup lands on the replaced copy (nlink 0) looks again and reads the file its name holds now.
+test('a legacy workspace.json replaced by rename while it is classified is read, not held as a second name', (t) => {
+  const f = fixture();
+  let race = null;
+  try {
+    race = stageLostName(join(f.coreDir, 'workspaces', 'fielded', 'workspace.json'));
+    const e = byId(buildManifest({ coreDir: f.coreDir, table: f.table }));
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.equal(e.fielded.harness, 'muse');
+    assert.equal(e.fielded.class, 'migrate');
+  } finally { race?.restore(); f.cleanup(); }
 });

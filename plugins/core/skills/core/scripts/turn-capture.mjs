@@ -49,6 +49,7 @@ import { withFileLock, foreignLockArtifact } from './file-lock.mjs';
 import { resolveStoragePath, prepareStorageDir, metricsEnabled, metricsHistoryFolders, metricsHistoryHeld, trustedMetricsDir } from './log-event.mjs';
 import { projectRootFor, projectStateDir, localStateDir, stateHarnessesPartial, stateLocations, pathPresence, detectStateHarness, readManifest, manifestTurnCaptureOptsOutUnverified, readCaptureOptOuts } from './project-state.mjs';
 import { isCliEntry } from './cli-entry.mjs';
+import { lstatSettledSync } from './fs-atomic.mjs';
 import { closeStorageRoot, purgeGeneratedCloseDirectory } from './close-artifacts.mjs';
 import { requireTrustedHome, coreHome } from './trusted-home.mjs';
 
@@ -298,7 +299,9 @@ function custodyProblemOnce(projectDir, { rowFile = null, healthOnly = false }) 
   const base = resolveStoragePath(projectDir);
   const dir = turnCaptureDir(projectDir);
   const rel = (p) => relative(resolve(projectDir), p) || '.';   // named as the caller sees it
-  const kind = (p) => { try { return lstatSync(p); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
+  // A purge removing a name while it is looked up can leave the lookup holding the removed copy
+  // (nlink 0); the name is looked up again, and a name that is gone reads as absent.
+  const kind = (p) => { try { return lstatSettledSync(p); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
   try {
     for (const d of healthOnly ? [base] : [base, dir]) {
       const st = kind(d);

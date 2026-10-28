@@ -89,12 +89,12 @@
  * --metrics-cache, bad record-mode input);
  * 1 fatal failure (including fail-closed producer identity).
  */
-import { lstatSync, readFileSync, readdirSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, mkdirSync } from 'node:fs';
 import { join, resolve, basename, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 import { isCliEntry } from './cli-entry.mjs';
 import { ensureScratchFor } from './project-artifacts.mjs';
-import { atomicWriteFileSync } from './fs-atomic.mjs';
+import { atomicWriteFileSync, lstatSettledSync } from './fs-atomic.mjs';
 import { loadSnapshot, stripGeneratedEdgesBlock, deriveSummary, refusalExit } from './generate-summary-index.mjs';
 import { parseFrontmatter, extractEdges } from './priority.mjs';
 import { gatherMetrics } from './metrics-check.mjs';
@@ -1434,7 +1434,7 @@ export async function resolveMetricsForRender(root, {
   // single-named regular file, or none, is read or replaced. A leaf that can't be examined is refused.
   if (metricsCachePath) {
     let leaf = null;
-    try { leaf = lstatSync(metricsCachePath); }
+    try { leaf = lstatSettledSync(metricsCachePath); }   // another render may be replacing it by rename
     catch (e) { if (e.code !== 'ENOENT') throw Object.assign(new Error(`--metrics-cache could not be examined (${e.code})`), { code: 'CACHE_OUTSIDE_PROJECT' }); }
     if (leaf && (!leaf.isFile() || leaf.nlink !== 1)) throw Object.assign(new Error(`--metrics-cache must be a single-named regular file (${metricsCachePath})`), { code: 'CACHE_OUTSIDE_PROJECT' });
   }

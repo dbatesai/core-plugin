@@ -7,7 +7,8 @@ import cp, { execFileSync, spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { ensureStoreIgnores } from '../../plugins/core/skills/core/scripts/store-ignores.mjs';
+import { ensureStoreIgnores, ensureLibDir, assertOrdinaryLeaf } from '../../plugins/core/skills/core/scripts/store-ignores.mjs';
+import { stageLostName } from '../helpers/lost-name-lookup.mjs';
 import { stampFile } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
 import { loadFreshIndex, generateSummaryIndex } from '../../plugins/core/skills/core/scripts/generate-summary-index.mjs';
 import { writeEnrichment } from '../../plugins/core/skills/core/scripts/enrichment-sidecar.mjs';
@@ -432,4 +433,55 @@ test('a per-turn writer only makes sure the ignore file is there: git is never r
     assert.deepEqual(calls, [], 'git was never run on the per-turn path');
     assert.equal(readFileSync(join(root, '_sessions', '.gitignore'), 'utf8'), '# mine\n', "the user's file is left alone");
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// A name another process replaces by rename can be looked up as the copy that just lost its name
+// (nlink 0). Each check below looks the name up again and judges what it holds now.
+function lostNameRoot() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'core-lost-name-')));
+  mkdirSync(join(root, '_memories'));
+  return root;
+}
+
+test('the cache folder ignore file replaced by rename while it is looked up is judged by what its name holds now', (t) => {
+  const root = lostNameRoot();
+  let race = null;
+  try {
+    const lib = ensureLibDir(root);
+    race = stageLostName(join(lib, '.gitignore'));
+    let error = null;
+    try { ensureLibDir(root); } catch (e) { error = e; }
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.equal(error, null, `refused while another writer's rename was in flight: ${error?.message}`);
+  } finally { race?.restore(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a file about to be written, replaced by rename while it is looked up, is still an ordinary file', (t) => {
+  const root = lostNameRoot();
+  const file = join(root, '_memories', 'day.jsonl');
+  writeFileSync(file, '{}\n');
+  let race = null;
+  try {
+    race = stageLostName(file);
+    let error = null;
+    try { assertOrdinaryLeaf(file); } catch (e) { error = e; }
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.equal(error, null, `refused while another writer's rename was in flight: ${error?.message}`);
+  } finally { race?.restore(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("CORE's own ignore file, replaced by rename while the check looks it up, is read and reported clean", (t) => {
+  const root = lostNameRoot();
+  let race = null;
+  try {
+    assert.deepEqual(ensureStoreIgnores(root), [], 'written fresh');
+    mkdirSync(join(root, '.git'));   // a repository at the root, so the ignore file is examined
+    race = stageLostName(join(root, '_memories', '.gitignore'));
+    const problems = ensureStoreIgnores(root);
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.deepEqual(problems, []);
+  } finally { race?.restore(); rmSync(root, { recursive: true, force: true }); }
 });

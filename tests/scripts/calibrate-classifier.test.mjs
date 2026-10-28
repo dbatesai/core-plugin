@@ -9,6 +9,7 @@ import {
   PRECISION_THRESHOLD, MIN_LABELED, resolveMinLabeled, MIN_LABELED_FLOOR,
   CANONICAL_STATES,
 } from '../../plugins/core/skills/core/scripts/calibrate-classifier.mjs';
+import { stageLostName } from '../helpers/lost-name-lookup.mjs';
 
 // --- per-class coverage gate ---
 
@@ -546,4 +547,22 @@ test('the import command in --json reports the cross-harness result, and the pac
     assert.equal(second.all_harnesses_calibrated, true, 'both harnesses: the --json result says so');
     assert.equal(second.is_calibrated, true, "and keeps this harness's own verdict");
   } finally { rmSync(home, { recursive: true, force: true }); rmSync(project, { recursive: true, force: true }); }
+});
+
+// A strict read whose lookup of a day file lands on a copy just replaced by rename (nlink 0) looks
+// again and reads what the name holds now.
+test('a classified day file replaced by rename while a strict read looks it up is read, not refused', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'core-calibrate-lost-name-'));
+  const file = join(dir, '2026-01-01.jsonl');
+  writeFileSync(file, JSON.stringify({ state: 'focused', turn_idx: 0 }) + '\n');
+  let race = null;
+  try {
+    race = stageLostName(file);
+    let turns = null, error = null;
+    try { turns = collectClassifiedTurns(dir, 10, { strict: true }); } catch (e) { error = e; }
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.equal(error, null, `refused while a rename was in flight: ${error?.message}`);
+    assert.equal(turns.length, 1);
+  } finally { race?.restore(); rmSync(dir, { recursive: true, force: true }); }
 });
