@@ -505,8 +505,9 @@ test('the collab files probe does not push when origin is not the destination de
   try {
     const hooks = plantPushHooks(f);
     const declared = 'git@example.com:someone/else.git';
+    const before = process.env.CORE_COLLAB_FILES_EXPECTED_REMOTE;
     const { row, started } = await tracedProbe(f.base, { filesRepo: f.repo }, { CORE_COLLAB_FILES_EXPECTED_REMOTE: declared });
-    assert.equal(process.env.CORE_COLLAB_FILES_EXPECTED_REMOTE, undefined, 'the variable is unset again after the call');
+    assert.equal(process.env.CORE_COLLAB_FILES_EXPECTED_REMOTE, before, 'the variable is back to what it was before the call');
     assert.ok(started.includes('remote'), `the remote was read; git started: ${JSON.stringify(started)}`);
     assert.equal(started.includes('push'), false, `no push ran; git started: ${JSON.stringify(started)}`);
     assert.equal(row.identity_status, 'DEGRADED');
