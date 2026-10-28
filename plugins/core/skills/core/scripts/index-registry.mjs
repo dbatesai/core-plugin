@@ -28,9 +28,11 @@
  *   node index-registry.mjs list                                      [--core-dir <dir>]
  *   node index-registry.mjs touch [--root <dir>] [--when <ISO>]       [--core-dir <dir>]
  *        also prints one line per state event: state-created, state-unverified (set aside
- *        unread), state-copied, state-moved (registry updated), state-foreign (another
- *        install's state; no new local fallback payload), state-ask
+ *        unread), state-copied, state-moved (registry updated), state-move-incomplete (the
+ *        next write retries the move), state-foreign (another install's state; no new local
+ *        fallback payload), state-ask
  *   node index-registry.mjs state --accept-move|--fresh [--root <dir>] [--core-dir <dir>]
+ *        exits 6 when accept-move is held on a step that can be retried (status move-held)
  *   node index-registry.mjs manifest [--root <dir>] [--set-json '<json>'] [--core-dir <dir>]
  *   node index-registry.mjs path --kind durable|hot [--name <file>] [--root <dir>] [--core-dir <dir>]
  *   node index-registry.mjs bootstrap [--root <dir>] [--session-started <ISO>] [--core-dir <dir>]
@@ -48,7 +50,7 @@ import { isCliEntry } from './cli-entry.mjs';
 import {
   canonical, classifyRegistration, resolveProjectRoot, stateDir, detectStateHarness, updateManifest, readManifest, writeBootstrap, readBootstrap,
   classifyStamp, writeStamp, STATE_DIRNAME, settleStateFolderName, adoptionCandidate, adoptForeignState, projectMigrationFence, insideMigration, repointMovedState,
-  carryMovedControlFiles, retireMoveVia,
+  carryMovedControlFiles, retireMoveVia, moveRegistryRow, sortMoveSteps,
 } from './project-state.mjs';
 
 /**
@@ -175,7 +177,8 @@ function rootOrThrow(root, coreDir) {
 /**
  * Stamp the project's last-active time (full overwrite of a single-owner file) and
  * report what the stamp rules did to the project's state on the way: set aside,
- * moved (the registry follows), another install's, or waiting on a question.
+ * moved or a move still incomplete (stateDir moves the registry row), another install's,
+ * or waiting on a question.
  */
 export function touchProject(coreDir, { root, harness = detectStateHarness(), when = new Date().toISOString() } = {}) {
   const core = coreDir || defaultCoreDir();
@@ -184,7 +187,6 @@ export function touchProject(coreDir, { root, harness = detectStateHarness(), wh
   const s = stateDir({ root: r, harness, kind: 'durable', coreDir: core, forWrite: true, onEvent: (e) => events.push(e) });
   if (s.status === 'foreign-install') events.push({ kind: 'state-foreign', dir: s.dir });
   if (s.status === 'ask') events.push({ kind: 'state-ask', oldPath: classifyStamp({ root: r, harness, coreDir: core }).oldPath });
-  for (const e of events) if (e.kind === 'state-moved' && e.oldPath) recordMove(core, e.oldPath, r);
   atomicWriteFileSync(join(s.dir, 'last-active'), when + '\n');
   return { root: r, harness, last_active: when, events };
 }
@@ -192,9 +194,12 @@ export function touchProject(coreDir, { root, harness = detectStateHarness(), wh
 /**
  * Settle a 'state-ask': the project's state verifies for a path whose folder and
  * parent are both gone. accept-move appends this folder to the move-via record, re-signs the
- * manifest and bootstrap record for it, re-stamps it here, retires the record and moves the
- * registry entry; a record append or re-sign that fails throws STATE_MOVE_CARRY_FAILED before
- * the stamp, so the question stays open. fresh sets the
+ * manifest and bootstrap record for it, carries the records naming the old path, and sorts the
+ * steps. With a step left to retry it returns `move-held` with `changed: false`, the `retry`
+ * steps and a `reason`, and leaves the stamp, so the question stays open and is asked again.
+ * Otherwise it moves the registry entry (a failure there is held the same way), re-stamps the
+ * state here, retires the record and returns `moved` with any `permanent` steps. A record append
+ * or re-sign that fails throws STATE_MOVE_CARRY_FAILED before the stamp. fresh sets the
  * state aside unread under superseded/ and starts new.
  */
 export function settleState(coreDir, { root, harness = detectStateHarness(), decision } = {}) {
@@ -207,11 +212,14 @@ export function settleState(coreDir, { root, harness = detectStateHarness(), dec
   if (fence) return { root: r, status: 'held', reason: fence, changed: false };
   if (decision === 'accept-move') {
     const { resigned, gen, dir } = carryMovedControlFiles({ real: r, harness, oldPath: verdict.oldPath, coreDir: core });
+    const repointed = repointMovedState({ root: r, harness, coreDir: core, oldPath: verdict.oldPath, accepted: true });
+    const registry = sortMoveSteps(repointed).retry.length ? undefined : moveRegistryRow(core, verdict.oldPath, r, { always: true });
+    const { permanent, retry } = sortMoveSteps({ ...repointed, registry });
+    const out = { root: r, oldPath: verdict.oldPath, repointed, resigned, ...(registry ? { registry } : {}) };
+    if (retry.length) return { ...out, status: 'move-held', changed: false, retry, reason: retry.map((x) => `${x.step}: ${x.reason || x.status}`).join('; ') };
     writeStamp({ root: r, harness, coreDir: core });
     retireMoveVia({ dir, gen });
-    const repointed = repointMovedState({ root: r, harness, coreDir: core, oldPath: verdict.oldPath });
-    recordMove(core, verdict.oldPath, r);
-    return { root: r, status: 'moved', oldPath: verdict.oldPath, changed: true, repointed, resigned };
+    return { ...out, status: 'moved', changed: true, permanent };
   }
   if (decision === 'fresh') {
     const dir = join(r, STATE_DIRNAME, harness);
@@ -325,7 +333,7 @@ export function main(argv = process.argv.slice(2)) {
       }
       case 'state': {
         const r = settleState(coreDir, { root: args.root, harness, decision: args.decision });
-        process.stdout.write(JSON.stringify(r) + '\n'); return 0;
+        process.stdout.write(JSON.stringify(r) + '\n'); return r.status === 'move-held' ? 6 : 0;
       }
       case 'manifest': {
         const root = rootOrThrow(args.root, coreDir);

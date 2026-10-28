@@ -531,6 +531,7 @@ function gitEntryAtOrAbove(root) {
 /**
  * Migrate one project root for one harness. Returns a summary:
  *   { status: 'migrated' | 'already-migrated' | 'nothing-to-migrate' | 'held' | 'lock-held', ... }
+ * plus `move_waiting: { code, file }` when the record step met a moved project whose carry failed.
  */
 export function applyMigration(opts = {}) {
   try { return duringMigration(() => applyMigrationInner(opts)); }
@@ -591,6 +592,7 @@ function currentMigrationCheck({ real, harness, coreDir, table }) {
     live: rec.live ?? null, superseded: rec.superseded || [], files: 0, released: rec.released ?? false, ...historyField(Array.isArray(rec.history) ? rec.history : []), fast: true };
 }
 
+/** Write the check record. Returns { code, file } when a moved project's carry failed on the way; otherwise nothing. */
 function recordMigrationCheck({ real, harness, coreDir, result, inputs, now }) {
   // A root pointer kept because git could not say, or a release held on a sibling's damaged receipt,
   // is unresolved: every run re-inspects it and says so.
@@ -604,7 +606,10 @@ function recordMigrationCheck({ real, harness, coreDir, result, inputs, now }) {
       status: result.status, root: real, harness, live: result.live ?? null, superseded: result.superseded || [],
       released: result.released ?? false, history: result.history || [], checked_at: now.toISOString(), ...inputs,
     }, null, 2) + '\n' });
-  } catch { /* no record just means the next startup takes the full path */ }
+  } catch (e) {
+    // No record just means the next startup takes the full path; a carry that failed is the move waiting on that file.
+    if (e?.code === 'STATE_MOVE_CARRY_FAILED') return { code: e.code, file: e.file };
+  }
 }
 
 function applyMigrationInner(opts = {}) {
@@ -616,8 +621,8 @@ function applyMigrationInner(opts = {}) {
   const seen = {};
   const result = fullMigration({ root, harness, coreDir, table, now, seen });
   if (typeof opts.beforeRecord === 'function') opts.beforeRecord();   // test seam: a change after the pass, before the record
-  recordMigrationCheck({ real, harness, coreDir, result, inputs: seen.inputs, now });
-  return result;
+  const waiting = recordMigrationCheck({ real, harness, coreDir, result, inputs: seen.inputs, now });
+  return waiting ? { ...result, move_waiting: waiting } : result;
 }
 
 function fullMigration({ root, harness, coreDir, table, now, seen }) {

@@ -32,7 +32,7 @@ import { withFileLock, acquireFileLock, withAcquiredFileLock } from './file-lock
 import { ensureRealFolders } from './store-ignores.mjs';
 import { mapProjectPathToSlug } from './project-slug.mjs';
 import { requireTrustedHome, containedPath } from './trusted-home.mjs';
-import { registerProject } from './index-registry.mjs';
+import { registerProject, readProjects, recordMove } from './index-registry.mjs';
 import { repointMovedCache } from './state-cache.mjs';
 
 export { STATE_DIRNAME, LEGACY_STATE_DIRNAME, settleStateFolderName } from './state-dirname.mjs';
@@ -502,9 +502,14 @@ function setAside(harnessDir, label) {
  * install's state and an unresolved move/copy ('ask') refuse new payload writes;
  * existing ~/.core/local/ history stays available to readers;
  * a moved project's new path is appended to its move-via record, its manifest and bootstrap
- * record are re-signed for that path, then it is re-stamped there and the record is retired. A
- * record append, re-sign or stamp write that fails throws STATE_MOVE_CARRY_FAILED and leaves the
- * stamp naming the old path, so the next write tries the move again. A read of a moved project
+ * record are re-signed for that path, the records naming the old path are carried
+ * (repointMovedState) and the registry row naming the old path exactly as written is moved. When no
+ * step is left to retry (sortMoveSteps), it is re-stamped there, the record is retired, `state-moved`
+ * is noted with any `permanent` steps, and the status is `moved`. Otherwise the stamp keeps naming
+ * the old path, `state-move-incomplete` is noted with the `retry` steps, and the status is
+ * `moved-incomplete`: the project folder is still handed back for ordinary writes, and the next
+ * write tries the move again. A record append, re-sign or stamp write that fails throws
+ * STATE_MOVE_CARRY_FAILED and leaves the stamp naming the old path. A read of a moved project
  * returns the stamp's old path as `oldPath`. A write at a verified project first consumes a
  * move-via record left there (see consumeMoveVia).
  *
@@ -578,14 +583,21 @@ export function stateDir({ root, harness, kind = 'durable', coreDir = defaultCor
       }
       if (!forWrite) return { dir: target.dir, location: 'project', status: 'moved', trusted: true, oldPath: verdict.oldPath };
       const { resigned, gen } = carryMovedControlFiles({ real, harness, oldPath: verdict.oldPath, coreDir });
+      const repointed = repointMovedState({ root: real, harness, coreDir, oldPath: verdict.oldPath });
+      const registry = moveRegistryRow(coreDir, verdict.oldPath, real);
+      const { permanent, retry } = sortMoveSteps({ ...repointed, registry });
+      const moved = { oldPath: verdict.oldPath, repointed, resigned, registry };
+      if (retry.length) {
+        note({ kind: 'state-move-incomplete', ...moved, retry });
+        return { dir: target.dir, location: 'project', status: 'moved-incomplete', trusted: true, oldPath: verdict.oldPath };
+      }
       try { writeStamp({ root: real, harness, coreDir }); }
       catch (e) {
         // A stamp that landed before the throw is the commit; one that did not leaves the move to be tried again.
         if (classifyStamp({ root: real, harness, coreDir }).status !== 'verified') throw moveCarryFailed('stamp', real, e);
       }
       retireMoveVia({ dir: harnessDir, gen });
-      const repointed = repointMovedState({ root: real, harness, coreDir, oldPath: verdict.oldPath });
-      note({ kind: 'state-moved', oldPath: verdict.oldPath, repointed, resigned });
+      note({ kind: 'state-moved', ...moved, ...(permanent.length ? { permanent } : {}) });
       return { dir: target.dir, location: 'project', status: 'moved', trusted: true, oldPath: verdict.oldPath };
     }
     case 'planted':
@@ -1133,16 +1145,18 @@ function carryMovedReceipt({ real, harness, dir, olds, coreDir }) {
 }
 
 /**
- * After a move that was verified (the stamp is this install's and the old folder is gone), carry
+ * For a move that was verified (the stamp is this install's and the old folder is gone), carry
  * the records that name the old path to the new one: the file baseline keyed by absolute path,
  * the signed metrics storage pin, and the signed migration receipt. Hashes and times are kept as
  * they were, so nothing is re-baselined. A pin that names somewhere other than under the old root,
- * or a receipt written for another root, is left as it was and reported. Never throws; the caller's
- * stamp and registry move have already landed.
+ * or a receipt written for another root, is left as it was and reported. Inside a migration, which
+ * holds the close lock the carry needs, the receipt is not tried and reads `deferred-in-migration`.
+ * Runs before the stamp names the new folder; `accepted` lists the project's own state among the
+ * locations while the stamp still reads as a move the person has accepted. Never throws.
  *
  * @returns {{cache: object, pins: {folder: string, status: string}[], receipts: {folder: string, status: string}[]}}
  */
-export function repointMovedState({ root, harness, coreDir = defaultCoreDir(), oldPath }) {
+export function repointMovedState({ root, harness, coreDir = defaultCoreDir(), oldPath, accepted = false }) {
   const result = { cache: { status: 'nothing-to-do', count: 0 }, pins: [], receipts: [] };
   if (typeof oldPath !== 'string' || !isAbsolute(oldPath)) return result;
   const real = canonical(root);
@@ -1150,8 +1164,12 @@ export function repointMovedState({ root, harness, coreDir = defaultCoreDir(), o
   if (!olds.length) return result;
   try { result.cache = repointMovedCache(real, olds); }
   catch (e) { result.cache = { status: 'held', count: 0, reason: String(e?.code || e?.message || e) }; }
+  const locations = () => {
+    const found = stateLocations({ root: real, harness, coreDir }).locations;
+    return accepted && !found.some((l) => l.kind === 'project') ? [{ kind: 'project', dir: join(real, STATE_DIRNAME, harness) }, ...found] : found;
+  };
   try {
-    for (const { dir } of stateLocations({ root: real, harness, coreDir }).locations) {
+    for (const { dir } of locations()) {
       const meta = join(dir, 'metrics');
       // Current only when it was signed for this exact spelling: after a rename by letter case the
       // old spelling still resolves here, and a pin left naming it is lost on the next move.
@@ -1174,13 +1192,54 @@ export function repointMovedState({ root, harness, coreDir = defaultCoreDir(), o
     result.pins.push({ folder: null, status: `held: ${String(e?.code || e?.message || e)}` });
   }
   try {
-    for (const { kind, dir } of stateLocations({ root: real, harness, coreDir }).locations) {
-      if (kind === 'project') result.receipts.push(carryMovedReceipt({ real, harness, dir, olds, coreDir }));
+    for (const { kind, dir } of locations()) {
+      if (kind === 'project') result.receipts.push(insideMigration() ? { folder: dir, status: 'deferred-in-migration' } : carryMovedReceipt({ real, harness, dir, olds, coreDir }));
     }
   } catch (e) {
     result.receipts.push({ folder: null, status: 'held', reason: String(e?.code || e?.message || e) });
   }
   return result;
+}
+
+/**
+ * Move the registry row for a moved project from `oldPath` to `real`. Without `always`, only a row
+ * whose path is `oldPath` exactly as written is moved, and none means `nothing-to-do`; with it the
+ * move is recorded whatever the rows say, and a row already naming `real` counts as
+ * `already-current`. A throw reads `held` with its reason; a release failure after the write keeps
+ * the landed row and attaches `lockReleaseFailures`.
+ * @returns {{status: string, reason?: string, lockReleaseFailures?: object[]}}
+ */
+export function moveRegistryRow(coreDir, oldPath, real, { always = false } = {}) {
+  try {
+    if (!always && !readProjects(coreDir).some((e) => e?.path === oldPath)) return { status: 'nothing-to-do' };
+    if (recordMove(coreDir, oldPath, real).moved) return { status: 'repointed' };
+    return readProjects(coreDir).some((e) => typeof e?.path === 'string' && canonical(e.path) === canonical(real)) ? { status: 'already-current' } : { status: 'held', reason: 'no-row' };
+  } catch (e) {
+    if (e?.code === 'LOCK_RELEASE_FAILED' && e.operationResult) return { status: 'repointed', lockReleaseFailures: [{ lockPath: e.lockPath, releaseResult: e.releaseResult }] };
+    return { status: 'held', reason: String(e?.code || e?.message || e) };
+  }
+}
+
+const DONE_STEPS = new Set(['repointed', 'already-current', 'nothing-to-do', 'no-receipt', 'no-pin-for-old-root']);
+const PERMANENT_STEPS = new Set(['left-tracked', 'left-unsigned', 'left-unreadable', 'left-root-mismatch', 'refused-target', 'left-outside-old-root']);
+
+/**
+ * Sort a move's step reports (repointMovedState's cache, pins and receipts, and the registry step)
+ * into `permanent`, which another pass cannot finish, and `retry`, which the move waits on; finished
+ * steps are dropped. A receipt held with its original not put back, and a cache held for its own
+ * custody or contents (a reason starting `cache-`), are permanent. Any status not known as finished
+ * or permanent is retry. Each entry is the report with its `step` named.
+ * @returns {{ permanent: object[], retry: object[] }}
+ */
+export function sortMoveSteps({ cache, pins = [], receipts = [], registry } = {}) {
+  const out = { permanent: [], retry: [] };
+  for (const [step, row] of [['cache', cache], ...pins.map((p) => ['pin', p]), ...receipts.map((r) => ['receipt', r]), ['registry', registry]]) {
+    if (!row || DONE_STEPS.has(row.status)) continue;
+    const permanent = PERMANENT_STEPS.has(row.status) || (row.status === 'held'
+      && ((step === 'receipt' && row.restored === false) || (step === 'cache' && String(row.reason).startsWith('cache-'))));
+    out[permanent ? 'permanent' : 'retry'].push({ step, ...row });
+  }
+  return out;
 }
 
 /**

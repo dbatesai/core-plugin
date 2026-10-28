@@ -5,10 +5,10 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { createHmac, randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join, sep } from 'node:path';
-import { registerProject, touchProject, settleState, recordBootstrap, main as registryMain } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
-import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp, readManifest, rebindMovedControlFiles } from '../../plugins/core/skills/core/scripts/project-state.mjs';
-import { withFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
+import { dirname, join, sep } from 'node:path';
+import { registerProject, touchProject, settleState, recordBootstrap, readProjects, main as registryMain } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
+import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp, readManifest, rebindMovedControlFiles, writeSignedFile, readSignedFileAt, sortMoveSteps } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { withFileLock, acquireFileLock, releaseFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
 import { checkMetricsDisclosure } from '../../plugins/core/skills/core/scripts/metrics-disclosure.mjs';
 import { stampFile, hashText, readProjectCache, projectCachePath } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
 
@@ -96,7 +96,9 @@ test('the user-answered move (state-ask, accept-move) repoints the same two reco
     rmSync(join(s.base, 'Drive'), { recursive: true, force: true });
     registerProject(s.coreDir, here);
     const out = settleState(s.coreDir, { root: here, harness: H, decision: 'accept-move' });
+    assert.equal(out.status, 'moved');
     assert.equal(out.changed, true);
+    assert.deepEqual(out.permanent, []);
     identityKept(s, here, projectId);
     assert.equal(out.repointed.cache.status, 'repointed');
     const stamp = readProjectCache(here).files[join(here, 'PROJECT.md')];
@@ -136,6 +138,7 @@ test('a damaged baseline is held and left as found, and the move still completes
     const ev = r.events.find((e) => e.kind === 'state-moved');
     assert.ok(ev, 'the move itself still goes through');
     assert.equal(ev.repointed.cache.status, 'held');
+    assert.deepEqual(ev.permanent, [{ step: 'cache', status: 'held', count: 0, reason: 'cache-corrupt' }], 'the damaged baseline is named, not retried');
     assert.equal(readFileSync(projectCachePath(moved), 'utf8'), '{ not json', 'damaged bytes are kept, not rewritten');
   } finally { s.cleanup(); }
 });
@@ -854,5 +857,192 @@ test('cleanup leaves a record another attempt appended after this one took its s
     assert.ok(seen && seen.from === m.p && seen.roots.includes(m.now), 'fixture: this attempt\'s record is in place before the stamp');
     assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified');
     assert.deepEqual(readVia(m.dir), other, 'the newer record is left for the attempt that wrote it');
+  } finally { s.cleanup(); }
+});
+
+// ---------- sorting a move's steps ----------
+
+test('a pin held: <code> sorts as retry; a cache held for its custody or contents is permanent, on its lock is retry', () => {
+  const sorted = sortMoveSteps({
+    cache: { status: 'held', count: 0, reason: 'cache-custody: the folder is a link' },
+    pins: [{ folder: '/p', status: 'held: EIO' }, { folder: '/q', status: 'already-current' }, { folder: '/r', status: 'refused-target' }],
+    receipts: [
+      { folder: '/p', status: 'held', reason: 'EIO', restored: false },
+      { folder: '/q', status: 'held', reason: 'EIO', restored: true },
+      { folder: '/r', status: 'deferred-in-migration' },
+      { folder: '/s', status: 'repointed', count: 1, lock: 'release-failed: /s/_close.lock' },
+      { folder: '/t', status: 'held', reason: 'FOLDER_UNSAFE' },
+    ],
+    registry: { status: 'held', reason: 'LOCK_HELD' },
+  });
+  assert.deepEqual(sorted.permanent.map((x) => `${x.step}:${x.folder ?? ''}:${x.status}`), ['cache::held', 'pin:/r:refused-target', 'receipt:/p:held']);
+  assert.deepEqual(sorted.retry.map((x) => `${x.step}:${x.folder ?? ''}:${x.status}`), ['pin:/p:held: EIO', 'receipt:/q:held', 'receipt:/r:deferred-in-migration', 'receipt:/t:held', 'registry::held']);
+  assert.deepEqual(sortMoveSteps({ cache: { status: 'held', count: 0, reason: 'LOCK_HELD' }, pins: [], receipts: [{ status: 'something-new' }] }).retry.map((x) => x.step), ['cache', 'receipt'], 'an unknown status is retry');
+  assert.deepEqual(sortMoveSteps({ cache: { status: 'held', count: 0, reason: 'cache-unreadable' } }).permanent.map((x) => x.step), ['cache']);
+});
+
+test('a cache held as cache-custody or cache-corrupt writes the stamp and lists the cache as permanent; a cache held on LOCK_HELD leaves the move incomplete', () => {
+  const s = sandbox();
+  try {
+    const { p } = seeded(s, 'Projects', 'Old');
+    const now = join(s.base, 'Projects', 'New');
+    renameSync(p, now);
+    registerProject(s.coreDir, now);
+    const stamp = join(now, '_core', H, 'stamp');
+    const stampBytes = readFileSync(stamp);
+    const r = withFileLock(join(dirname(projectCachePath(now)), '.state-cache.lock'), () => touchProject(s.coreDir, { root: now, harness: H }));
+    assert.equal(r.events.some((e) => e.kind === 'state-moved'), false, 'no completed move is reported');
+    const ev = r.events.find((e) => e.kind === 'state-move-incomplete');
+    assert.deepEqual(ev?.retry, [{ step: 'cache', status: 'held', count: 0, reason: 'LOCK_HELD' }]);
+    assert.deepEqual(readFileSync(stamp), stampBytes, 'the stamp still names the old folder');
+    const again = touchProject(s.coreDir, { root: now, harness: H });
+    assert.equal(again.events.find((e) => e.kind === 'state-moved')?.repointed.cache.status, 'repointed', 'the next pass carries the cache and completes the move');
+  } finally { s.cleanup(); }
+});
+
+// ---------- the person's answer to a move commits only a whole move ----------
+
+const RECEIPT = 'migrated-from.json';
+
+/** A seeded project with a signed migration receipt, moved where its old folder and that folder's parent are both gone. */
+function askedMove(s) {
+  const { p } = seeded(s, 'Drive', 'Projects', 'P');
+  const state = join(p, '_core', H);
+  writeSignedFile({ dir: state, name: RECEIPT, coreDir: s.coreDir, body: JSON.stringify({ complete: true, harness: H, root: p, live: 'legacy', superseded: [],
+    files: [{ from: join(s.coreDir, 'workspaces', 'legacy', 'notes.md'), to: join(state, 'notes.md'), sha256: '0'.repeat(64), length: 1 }] }, null, 2) + '\n' });
+  const here = join(s.base, 'P');
+  renameSync(p, here);
+  rmSync(join(s.base, 'Drive'), { recursive: true, force: true });
+  registerProject(s.coreDir, here);
+  const dir = join(here, '_core', H);
+  assert.equal(classifyStamp({ root: here, harness: H, coreDir: s.coreDir }).status, 'ask', 'precondition: the question is asked');
+  const receiptBytes = () => [readFileSync(join(dir, RECEIPT)), readFileSync(join(dir, `${RECEIPT}.mac`))];
+  return { p, here, dir, stamp: join(dir, 'stamp'), stampBytes: readFileSync(join(dir, 'stamp')), receiptBytes };
+}
+
+const acceptMove = (s, a) => settleState(s.coreDir, { root: a.here, harness: H, decision: 'accept-move' });
+
+/** The question is still open: the stamp, the receipt and the registry row are as they were. */
+function stillAsked(s, a, receiptBefore) {
+  assert.deepEqual(readFileSync(a.stamp), a.stampBytes, 'the stamp is unchanged');
+  assert.equal(classifyStamp({ root: a.here, harness: H, coreDir: s.coreDir }).status, 'ask', 'the person is asked again');
+  if (receiptBefore) assert.deepEqual(a.receiptBytes(), receiptBefore, 'the receipt is untouched');
+}
+
+/** A second accept-move commits: moved, receipt carried, stamp current, one registry row for the new folder. */
+function secondAcceptCommits(s, a) {
+  const out = acceptMove(s, a);
+  assert.equal(out.status, 'moved', JSON.stringify(out));
+  assert.equal(out.changed, true);
+  assert.equal(classifyStamp({ root: a.here, harness: H, coreDir: s.coreDir }).status, 'verified');
+  assert.equal(JSON.parse(readSignedFileAt({ dir: a.dir, name: RECEIPT, coreDir: s.coreDir })).root, a.here, 'the receipt is carried');
+  assert.deepEqual(readProjects(s.coreDir).map((e) => e.path), [a.here]);
+  return out;
+}
+
+test('accept-move with the close lock held returns move-held with the reason, leaves the stamp and the receipt, and the state command exits 6; a second accept-move after the lock frees commits', () => {
+  const s = sandbox();
+  try {
+    const a = askedMove(s);
+    const before = a.receiptBytes();
+    const lockFile = join(a.here, '_memories', '_close.lock');
+    const lock = acquireFileLock(lockFile, { extra: { session_id: 'test-close' } });
+    assert.ok(lock.ok, 'fixture: the close lock is held');
+    let out, code, printed = '';
+    try {
+      out = acceptMove(s, a);
+      const write = process.stdout.write;
+      process.stdout.write = (chunk) => { printed += chunk; return true; };
+      try { code = registryMain(['state', '--accept-move', '--root', a.here, '--harness', H, '--core-dir', s.coreDir]); }
+      finally { process.stdout.write = write; }
+    } finally { releaseFileLock(lockFile, lock.nonce); }
+    assert.equal(out.status, 'move-held', JSON.stringify(out));
+    assert.equal(out.changed, false);
+    assert.match(out.reason, /^receipt: lock-/);
+    assert.deepEqual(out.retry.map((x) => x.step), ['receipt']);
+    assert.equal(code, 6, 'the CLI exit tells a held move from a finished one');
+    assert.equal(JSON.parse(printed).status, 'move-held');
+    stillAsked(s, a, before);
+    assert.ok(readProjects(s.coreDir).some((e) => e.path === a.p), 'the registry row still names the old path');
+    secondAcceptCommits(s, a);
+  } finally { s.cleanup(); }
+});
+
+test('the state command exits 0 when a migration fence holds the answer', () => {
+  const s = sandbox();
+  try {
+    const a = askedMove(s);
+    writeFileSync(join(a.dir, '.migrating'), '');
+    let printed = '';
+    const write = process.stdout.write;
+    process.stdout.write = (chunk) => { printed += chunk; return true; };
+    let code;
+    try { code = registryMain(['state', '--accept-move', '--root', a.here, '--harness', H, '--core-dir', s.coreDir]); }
+    finally { process.stdout.write = write; }
+    assert.equal(JSON.parse(printed).status, 'held');
+    assert.equal(code, 0);
+  } finally { s.cleanup(); }
+});
+
+test('accept-move with a permanent step commits and names the step', () => {
+  const s = sandbox();
+  try {
+    const a = askedMove(s);
+    writeFileSync(projectCachePath(a.here), '{ not json');
+    const out = acceptMove(s, a);
+    assert.equal(out.status, 'moved', JSON.stringify(out));
+    assert.deepEqual(out.permanent, [{ step: 'cache', status: 'held', count: 0, reason: 'cache-corrupt' }]);
+    assert.equal(classifyStamp({ root: a.here, harness: H, coreDir: s.coreDir }).status, 'verified');
+  } finally { s.cleanup(); }
+});
+
+test('accept-move whose registry write fails returns move-held with the registry reason and no stamp; a second accept-move commits', () => {
+  const s = sandbox();
+  try {
+    const a = askedMove(s);
+    let hit = 0;
+    const out = withRename((rename, from, to, ...rest) => {
+      if (to === join(s.coreDir, 'projects.json') && !hit++) throw eio();
+      return rename(from, to, ...rest);
+    }, () => acceptMove(s, a));
+    assert.equal(hit, 1, 'fixture: the registry write was reached');
+    assert.equal(out.status, 'move-held', JSON.stringify(out));
+    assert.deepEqual(out.registry, { status: 'held', reason: 'EIO' });
+    assert.equal(out.reason, 'registry: EIO');
+    stillAsked(s, a);
+    const second = secondAcceptCommits(s, a);
+    assert.equal(second.registry.status, 'repointed');
+  } finally { s.cleanup(); }
+});
+
+test('accept-move whose stamp write fails after the registry row moved is asked again, and a second accept-move counts the moved row as landed and stamps', () => {
+  const s = sandbox();
+  try {
+    const a = askedMove(s);
+    const { err, hit } = failingRename(a.stamp, () => acceptMove(s, a));
+    assert.equal(hit, 1, 'fixture: the stamp write was reached');
+    assert.ok(err, 'the failed stamp write is reported');
+    assert.deepEqual(readProjects(s.coreDir).map((e) => e.path), [a.here], 'precondition: the registry row already names the new folder');
+    stillAsked(s, a);
+    const second = secondAcceptCommits(s, a);
+    assert.equal(second.registry.status, 'already-current');
+  } finally { s.cleanup(); }
+});
+
+test('accept-move whose registry lock cannot be released reports the row moved with the release failure', () => {
+  const s = sandbox();
+  try {
+    const a = askedMove(s);
+    const lockPath = join(s.coreDir, 'index.lock');
+    let failed = 0;
+    const out = withRename((rename, from, to, ...rest) => {
+      if (String(from).startsWith(lockPath) && String(to).endsWith('.done') && !failed++) throw eio();
+      return rename(from, to, ...rest);
+    }, () => acceptMove(s, a));
+    assert.equal(failed, 1, 'fixture: the registry lock release was reached');
+    assert.equal(out.status, 'moved', JSON.stringify(out));
+    assert.equal(out.registry.status, 'repointed');
+    assert.equal(out.registry.lockReleaseFailures?.[0]?.lockPath, lockPath);
+    assert.equal(classifyStamp({ root: a.here, harness: H, coreDir: s.coreDir }).status, 'verified');
   } finally { s.cleanup(); }
 });

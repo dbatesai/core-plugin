@@ -1,13 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, realpathSync, renameSync } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { registerProject, touchProject } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
 import { applyMigration } from '../../plugins/core/skills/core/scripts/migrate-workspace-state.mjs';
-import { readSignedFileAt, writePinSigned, readPinSigned, classifyStamp } from '../../plugins/core/skills/core/scripts/project-state.mjs';
-import { stampFile, readProjectCache } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
-import { acquireFileLock, releaseFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
+import { readSignedFileAt, writePinSigned, readPinSigned, classifyStamp, stateDir, duringMigration } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { stampFile, readProjectCache, projectCachePath } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
+import { acquireFileLock, releaseFileLock, withFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
+
+const MIGRATE = fileURLToPath(new URL('../../plugins/core/skills/core/scripts/migrate-workspace-state.mjs', import.meta.url));
 
 const H = 'claude-code';
 const RECEIPT = 'migrated-from.json';
@@ -56,7 +62,7 @@ function migratedMoved(s) {
   const state = join(now, '_core', H);
   const stampPath = join(state, 'stamp');
   const receiptBytes = () => [readFileSync(join(state, RECEIPT)), readFileSync(join(state, `${RECEIPT}.mac`))];
-  return { old, now, state, stampPath, oldStamp: readFileSync(stampPath), receiptFiles: seeded.files.length, receiptBytes };
+  return { old, now, state, stampPath, oldStamp: readFileSync(stampPath), receiptFiles: seeded.files.length, receiptBytes, table };
 }
 
 // Paths are matched in their JSON-escaped form, then written with forward slashes, so Windows paths compare too.
@@ -151,22 +157,117 @@ test('a moved run repeated with the old stamp written back reaches the same end 
   } finally { s.cleanup(); }
 });
 
+/** Run `fn` while another session holds the project's close lock. */
+function closeLockHeld(m, fn) {
+  const lockFile = join(m.now, '_memories', '_close.lock');
+  const lock = acquireFileLock(lockFile, { extra: { session_id: 'test-close' } });
+  assert.ok(lock.ok, 'fixture: the close lock is held');
+  try { return fn(); } finally { releaseFileLock(lockFile, lock.nonce); }
+}
+
 test('a receipt carry held by the close lock is carried by the next moved run', () => {
   const reference = cleanRunEndState();
   const s = sandbox();
   try {
     const m = migratedMoved(s);
-    const lockFile = join(m.now, '_memories', '_close.lock');
-    const lock = acquireFileLock(lockFile, { extra: { session_id: 'test-close' } });
-    assert.ok(lock.ok, 'fixture: the close lock is held');
-    let held;
-    try { held = startup(s, m); } finally { releaseFileLock(lockFile, lock.nonce); }
-    assert.deepEqual(held?.receipts, [{ status: 'held', reason: 'lock-held' }]);
+    const touched = closeLockHeld(m, () => touchProject(s.coreDir, { root: m.now, harness: H, when: WHEN }));
+    assert.equal(touched.events.some((e) => e.kind === 'state-moved'), false, 'no completed move is reported');
+    const held = touched.events.find((e) => e.kind === 'state-move-incomplete');
+    assert.deepEqual(held?.repointed.receipts.map(({ folder: _folder, ...r }) => r), [{ status: 'held', reason: 'lock-held' }]);
+    assert.deepEqual(readFileSync(m.stampPath), m.oldStamp, 'the stamp still names the old folder');
     assert.equal(endState(s, m).receipt.root, '<BASE>/Projects/Old', 'the held receipt still names the old root');
 
-    writeBackOldStamp(s, m);
     const run = startup(s, m);
     assert.deepEqual(run?.receipts, [{ status: 'repointed', count: m.receiptFiles }]);
     assert.deepEqual(endState(s, m), reference);
+  } finally { s.cleanup(); }
+});
+
+test('a retry after a partial pass reports the finished pin and receipt already-current', () => {
+  const reference = cleanRunEndState();
+  const s = sandbox();
+  try {
+    const m = migratedMoved(s);
+    const cacheLock = join(dirname(projectCachePath(m.now)), '.state-cache.lock');
+    const touched = withFileLock(cacheLock, () => touchProject(s.coreDir, { root: m.now, harness: H, when: WHEN }));
+    const first = touched.events.find((e) => e.kind === 'state-move-incomplete');
+    assert.ok(first, 'a cache held on its lock leaves the move incomplete');
+    assert.deepEqual(first.retry.map((r) => [r.step, r.reason]), [['cache', 'LOCK_HELD']]);
+    assert.deepEqual(first.repointed.pins.map((p) => p.status), ['repointed']);
+    assert.deepEqual(first.repointed.receipts.map((r) => r.status), ['repointed']);
+    const run = startup(s, m);
+    assert.deepEqual(run, { cache: 'repointed', pins: ['already-current'], receipts: [{ status: 'already-current' }] });
+    assert.deepEqual(endState(s, m), reference);
+  } finally { s.cleanup(); }
+});
+
+/** Startup's drift check, as the CLI runs it. */
+function driftCheck(s, root) {
+  const r = spawnSync(process.execPath, [MIGRATE, '--drift-check', '--root', root, '--harness', H, '--core-dir', s.coreDir], { encoding: 'utf8' });
+  let json = null;
+  try { json = JSON.parse(r.stdout); } catch { /* reported by the caller */ }
+  return { status: r.status, json, out: r.stdout + r.stderr };
+}
+
+test('applyMigration on a moved project defers the receipt and returns moved-incomplete, writes the check record for the new root, and the following drift check finishes the move and exits 0', () => {
+  const s = sandbox();
+  try {
+    const m = migratedMoved(s);
+    const events = [];
+    const inside = duringMigration(() => stateDir({ root: m.now, harness: H, coreDir: s.coreDir, forWrite: true, onEvent: (e) => events.push(e) }));
+    assert.equal(inside.status, 'moved-incomplete');
+    assert.equal(inside.dir, m.state, 'the project folder is handed back');
+    const ev = events.find((e) => e.kind === 'state-move-incomplete');
+    assert.deepEqual(ev?.repointed.receipts, [{ folder: m.state, status: 'deferred-in-migration' }]);
+    assert.deepEqual(readFileSync(m.stampPath), m.oldStamp, 'the stamp still names the old folder');
+
+    const applied = applyMigration({ root: m.now, harness: H, coreDir: s.coreDir, table: m.table });
+    assert.equal(applied.status, 'nothing-to-migrate', JSON.stringify(applied));
+    assert.deepEqual(readFileSync(m.stampPath), m.oldStamp, 'the migration leaves the stamp for a later pass');
+    assert.equal(JSON.parse(m.receiptBytes()[0]).root, m.old, 'the receipt waits');
+    const record = JSON.parse(readSignedFileAt({ dir: m.state, name: 'migration-check.json', coreDir: s.coreDir }));
+    assert.equal(record.root, m.now, 'the check record is written for the new root');
+
+    const drift = driftCheck(s, m.now);
+    assert.equal(drift.status, 0, drift.out);
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified', 'the drift check finished the move');
+    assert.equal(JSON.parse(m.receiptBytes()[0]).root, m.now, 'the receipt was carried');
+  } finally { s.cleanup(); }
+});
+
+test('--drift-check with the close lock held by another session leaves the move incomplete, reports receipt-unverified naming the old root and exits 3; the next touch finishes the move', () => {
+  const s = sandbox();
+  try {
+    const m = migratedMoved(s);
+    const drift = closeLockHeld(m, () => driftCheck(s, m.now));
+    assert.equal(drift.status, 3, drift.out);
+    assert.equal(drift.json?.status, 'receipt-unverified');
+    assert.ok(String(drift.json.problems[0]).includes(m.old), `the problem names the old root: ${drift.json.problems[0]}`);
+    assert.deepEqual(readFileSync(m.stampPath), m.oldStamp, 'the stamp still names the old folder');
+    const run = startup(s, m);
+    assert.deepEqual(run?.receipts, [{ status: 'repointed', count: m.receiptFiles }], 'the next touch carries the receipt');
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified');
+  } finally { s.cleanup(); }
+});
+
+test('a STATE_MOVE_CARRY_FAILED in the migration\'s record step appears as move_waiting, and the status is one --apply exits 0 on', () => {
+  const s = sandbox();
+  try {
+    const m = migratedMoved(s);
+    const mac = join(m.state, 'workspace.json.mac');
+    const original = fs.renameSync;
+    let hit = 0;
+    fs.renameSync = (from, to, ...rest) => {
+      if (to === mac && !hit++) throw Object.assign(new Error('synthetic write failure'), { code: 'EIO' });
+      return original(from, to, ...rest);
+    };
+    syncBuiltinESMExports();
+    let applied;
+    try { applied = applyMigration({ root: m.now, harness: H, coreDir: s.coreDir, table: m.table }); }
+    finally { fs.renameSync = original; syncBuiltinESMExports(); }
+    assert.equal(hit, 1, 'fixture: the manifest re-sign was reached');
+    assert.deepEqual(applied.move_waiting, { code: 'STATE_MOVE_CARRY_FAILED', file: 'workspace.json' });
+    assert.equal(applied.status, 'nothing-to-migrate', 'not a blocked status, so the CLI exits 0');
+    assert.deepEqual(readFileSync(m.stampPath), m.oldStamp, 'the stamp still names the old folder');
   } finally { s.cleanup(); }
 });
