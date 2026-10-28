@@ -7,17 +7,31 @@ import { createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerProject, touchProject, settleState } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
-import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp, readManifest } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { checkMetricsDisclosure } from '../../plugins/core/skills/core/scripts/metrics-disclosure.mjs';
 import { stampFile, hashText, readProjectCache, projectCachePath } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
 
 const H = 'claude-code';
+const ENV = { CORE_HARNESS: H };
 
 function sandbox() {
   const base = realpathSync(realpathSync.native(mkdtempSync(join(tmpdir(), 'moved-repoint-'))));
   const coreDir = join(base, 'home', '.core');
   mkdirSync(coreDir, { recursive: true });
   const mk = (...parts) => { const p = join(base, ...parts); mkdirSync(p, { recursive: true }); return p; };
-  return { base, coreDir, mk, cleanup: () => rmSync(base, { recursive: true, force: true }) };
+  return { base, home: join(base, 'home'), coreDir, mk, cleanup: () => rmSync(base, { recursive: true, force: true }) };
+}
+
+/** Show the notice in `p` and return its project_id, so a move can be checked to keep both. */
+function noticeSeen(s, p) {
+  assert.equal(checkMetricsDisclosure({ projectDir: p, home: s.home, env: ENV }).shown, true, 'fixture: the notice is shown once');
+  return readManifest({ root: p, harness: H, coreDir: s.coreDir }).project_id;
+}
+
+/** After a move, the project keeps its identity and the notice it has seen. */
+function identityKept(s, now, projectId) {
+  assert.equal(readManifest({ root: now, harness: H, coreDir: s.coreDir }).project_id, projectId, 'project_id is unchanged by the move');
+  assert.equal(checkMetricsDisclosure({ projectDir: now, home: s.home, env: ENV }).shown, false, 'the notice is not shown again');
 }
 
 // A registered project with one stamped file and a signed metrics pin, as a few sessions would leave it.
@@ -41,6 +55,7 @@ test('a confirmed move carries the file baseline and the metrics pin to the new 
   const s = sandbox();
   try {
     const { p, text } = seeded(s, 'Projects', 'Old');
+    const projectId = noticeSeen(s, p);
     const moved = join(s.base, 'Projects', 'New');
     renameSync(p, moved);
     registerProject(s.coreDir, moved);
@@ -49,6 +64,7 @@ test('a confirmed move carries the file baseline and the metrics pin to the new 
     assert.ok(ev, 'the move is reported');
     assert.equal(ev.repointed.cache.status, 'repointed');
     assert.equal(ev.repointed.cache.count, 1);
+    identityKept(s, moved, projectId);
 
     const files = readProjectCache(moved).files;
     assert.deepEqual(Object.keys(files), [join(moved, 'PROJECT.md')], 'the old key is gone, the new one is present');
@@ -71,12 +87,14 @@ test('the user-answered move (state-ask, accept-move) repoints the same two reco
   const s = sandbox();
   try {
     const { p, text } = seeded(s, 'Drive', 'Projects', 'P');
+    const projectId = noticeSeen(s, p);
     const here = join(s.base, 'P');
     renameSync(p, here);
     rmSync(join(s.base, 'Drive'), { recursive: true, force: true });
     registerProject(s.coreDir, here);
     const out = settleState(s.coreDir, { root: here, harness: H, decision: 'accept-move' });
     assert.equal(out.changed, true);
+    identityKept(s, here, projectId);
     assert.equal(out.repointed.cache.status, 'repointed');
     const stamp = readProjectCache(here).files[join(here, 'PROJECT.md')];
     assert.equal(stamp.last_hash, hashText(text));
@@ -150,6 +168,13 @@ function boundMac(coreDir, name, bytes, root) {
 function bindTo(coreDir, dir, name, root) {
   const file = join(dir, name);
   writeFileSync(`${file}.mac`, boundMac(coreDir, name, readFileSync(file), root) + '\n');
+}
+
+/** Sign `name` in `dir` path-free, the form that reads as legacy, keeping its body. */
+function unbind(coreDir, dir, name) {
+  const file = join(dir, name);
+  const { secret } = readInstallIdentity({ coreDir });
+  writeFileSync(`${file}.mac`, createHmac('sha256', secret).update(JSON.stringify([name, readFileSync(file).toString('base64')])).digest('hex') + '\n');
 }
 
 /** The body and MAC of `name` in a project's state, as bytes on disk. */
@@ -406,6 +431,7 @@ test('a move with a path-free manifest and no bootstrap record completes and lea
   const s = sandbox();
   try {
     const { p } = seeded(s, 'Projects', 'Old');
+    unbind(s.coreDir, join(p, '_core', H), WS);
     const before = pair(p, WS);
     const now = join(s.base, 'Projects', 'New');
     renameSync(p, now);

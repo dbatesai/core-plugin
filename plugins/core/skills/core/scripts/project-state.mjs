@@ -1201,19 +1201,34 @@ function sleepMs(ms) {
 
 const MANIFEST = 'workspace.json';
 
-/** The manifest for (root, harness), or null when absent, untrusted, tracked, or its MAC fails. */
-export function readManifest({ root, harness, coreDir = defaultCoreDir(), throwReadErrors = false }) {
-  const text = readSignedFile({ root, harness, name: MANIFEST, coreDir, throwReadErrors });
-  if (text === null) return null;
-  try { return JSON.parse(text); } catch { return null; }
+// A manifest signed path-free proves only that this install wrote it, not for which folder, so it
+// could be a copy of another project's. Its opt-ins and its record of the notice are not honored;
+// its identity, data fields and opt-outs are.
+function legacyManifestFields(m) {
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return m;
+  const { metrics_disclosure_shown: _shown, metrics_disclosure_version: _version, ...kept } = m;
+  for (const optIn of ['metrics_enabled', 'turn_capture']) if (kept[optIn] === true) delete kept[optIn];
+  return kept;
 }
 
 /**
- * Merge `fields` into the manifest. A manifest created here gets a fresh random
- * project_id; a copied project's replacement manifest therefore gets a new one.
- * A manifest whose MAC doesn't verify is set aside unread (never deleted) and the
- * merge starts from empty. Throws MANIFEST_UNPARSEABLE rather than overwrite a
- * verified manifest it cannot parse.
+ * The manifest for (root, harness), or null when absent, untrusted, tracked, or its MAC fails. One
+ * signed path-free reads with its opt-ins and notice fields dropped; everything else is kept.
+ */
+export function readManifest({ root, harness, coreDir = defaultCoreDir(), throwReadErrors = false }) {
+  const hit = readRootBoundFile({ root, harness, name: MANIFEST, coreDir, throwReadErrors });
+  if (hit === null) return null;
+  let m;
+  try { m = JSON.parse(hit.text); } catch { return null; }
+  return hit.form === 'legacy' ? legacyManifestFields(m) : m;
+}
+
+/**
+ * Merge `fields` into the manifest and sign it for the project folder. A manifest created here gets
+ * a fresh random project_id; a copied project's replacement manifest therefore gets a new one.
+ * A manifest whose MAC doesn't verify is set aside unread (never deleted) and the merge starts from
+ * empty. One signed path-free is merged as readManifest reads it, so it keeps its project_id.
+ * Throws MANIFEST_UNPARSEABLE rather than overwrite a verified manifest it cannot parse.
  */
 export function updateManifest({ root, harness, coreDir = defaultCoreDir(), fields = {}, onEvent }) {
   const s = stateDir({ root, harness, kind: 'durable', coreDir, forWrite: true, onEvent });
@@ -1221,22 +1236,23 @@ export function updateManifest({ root, harness, coreDir = defaultCoreDir(), fiel
   return withFileLock(`${file}.lock`, () => {
     let current = {};
     if (existsSync(file)) {
-      const text = readSignedFile({ root, harness, name: MANIFEST, coreDir });
-      if (text === null) {
+      const hit = readRootBoundFile({ root, harness, name: MANIFEST, coreDir });
+      if (hit === null) {
         // An untrusted manifest can only make capture safer: its opt-out survives the set-aside.
         current = readCaptureOptOuts(file);
         renameSync(file, `${file}.unverified-${isoStamp()}`);
       } else {
         // An unparseable manifest is surfaced, never silently replaced.
-        try { current = JSON.parse(text); } catch (err) {
+        try { current = JSON.parse(hit.text); } catch (err) {
           throw Object.assign(new Error(`manifest-unparseable: ${file}: ${err.message}`), { code: 'MANIFEST_UNPARSEABLE' });
         }
+        if (hit.form === 'legacy') current = legacyManifestFields(current);
       }
     }
     const next = { ...current, ...fields };
     if (!next.project_id) next.project_id = randomBytes(16).toString('hex');
     if (!next.harness) next.harness = harness;
-    writeSignedFile({ dir: s.dir, name: MANIFEST, body: JSON.stringify(next, null, 2) + '\n', coreDir });
+    writeSignedFile({ dir: s.dir, name: MANIFEST, body: JSON.stringify(next, null, 2) + '\n', coreDir, root });
     return next;
   });
 }
@@ -1286,21 +1302,24 @@ function optOutManifests(root, harness) {
 
 const BOOTSTRAP = 'last-bootstrap.json';
 
-/** Record that bootstrap ran; signed, owner-only, written under its own lock. */
+/** Record that bootstrap ran; signed for the project folder, owner-only, written under its own lock. */
 export function writeBootstrap({ root, harness, coreDir = defaultCoreDir(), record }) {
   const s = stateDir({ root, harness, kind: 'durable', coreDir, forWrite: true });
   const file = join(s.dir, BOOTSTRAP);
   withFileLock(`${file}.lock`, () => {
-    writeSignedFile({ dir: s.dir, name: BOOTSTRAP, body: JSON.stringify(record, null, 2) + '\n', coreDir, mode: 0o600 });
+    writeSignedFile({ dir: s.dir, name: BOOTSTRAP, body: JSON.stringify(record, null, 2) + '\n', coreDir, mode: 0o600, root });
   });
   return file;
 }
 
-/** The verified bootstrap record, or null (absent, untrusted, tracked, or MAC fails). */
+/**
+ * The verified bootstrap record, or null (absent, untrusted, tracked, or MAC fails). One signed
+ * path-free could be another project's, so it reads as absent and startup runs in full.
+ */
 export function readBootstrap({ root, harness, coreDir = defaultCoreDir() }) {
-  const text = readSignedFile({ root, harness, name: BOOTSTRAP, coreDir });
-  if (text === null) return null;
-  try { return JSON.parse(text); } catch { return null; }
+  const hit = readRootBoundFile({ root, harness, name: BOOTSTRAP, coreDir });
+  if (hit === null || hit.form === 'legacy') return null;
+  try { return JSON.parse(hit.text); } catch { return null; }
 }
 
 // ---------- adopting another install's state (a restore) ----------
@@ -1561,11 +1580,11 @@ export function adoptForeignState({ root, harness, coreDir = defaultCoreDir(), d
       if (ok(manifest[field])) next[field] = manifest[field]; else notImported.push(field);
     }
     withFileLock(`${manifestFile}.lock`, () => {
-      writeSignedFile({ dir: harnessDir, name: MANIFEST, body: JSON.stringify(next, null, 2) + '\n', coreDir });
+      writeSignedFile({ dir: harnessDir, name: MANIFEST, body: JSON.stringify(next, null, 2) + '\n', coreDir, root: real });
     });
   } else if (localOptOut || localTurnOptOut) {
     withFileLock(`${manifestFile}.lock`, () => {
-      writeSignedFile({ dir: harnessDir, name: MANIFEST, body: JSON.stringify({ ...(localOptOut ? { metrics_enabled: false } : {}), ...(localTurnOptOut ? { turn_capture: false } : {}), harness }, null, 2) + '\n', coreDir });
+      writeSignedFile({ dir: harnessDir, name: MANIFEST, body: JSON.stringify({ ...(localOptOut ? { metrics_enabled: false } : {}), ...(localTurnOptOut ? { turn_capture: false } : {}), harness }, null, 2) + '\n', coreDir, root: real });
     });
   }
   const registered = registerProject(coreDir, real, { home: dirname(canonical(coreDir)), confirmNew: true });

@@ -3,7 +3,7 @@
 // cross-machine locks, and the no-hand-built-path gate. Every test runs in temp dirs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, realpathSync, chmodSync, statSync, utimesSync, renameSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, realpathSync, chmodSync, statSync, utimesSync, renameSync, copyFileSync, cpSync } from 'node:fs';
 import { tmpdir, hostname } from 'node:os';
 import { join, dirname, sep } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolveRegisteredRoot } from '../../plugins/core/skills/core/scripts/close-pass.mjs';
 import { registerProject, touchProject, recordBootstrap, readBootstrapRecord } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
-import { readManifest, updateManifest, ensureInstallIdentity, classifyStamp, stateDir, writeSignedFile, writePinSigned, readRegisteredRoots, registryEntryPath } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { readManifest, updateManifest, ensureInstallIdentity, classifyStamp, stateDir, writeSignedFile, writePinSigned, readRegisteredRoots, registryEntryPath, contentMac, readInstallIdentity, adoptForeignState, localStateDir } from '../../plugins/core/skills/core/scripts/project-state.mjs';
 import { checkMetricsDisclosure, NOTICE_TEXT, NOTICE_VERSION } from '../../plugins/core/skills/core/scripts/metrics-disclosure.mjs';
 import { applyMigration, checkLegacyDrift } from '../../plugins/core/skills/core/scripts/migrate-workspace-state.mjs';
 import { operationalMetricsDir } from '../../plugins/core/skills/core/scripts/log-event.mjs';
@@ -545,6 +545,179 @@ test('the tracked guard still sees a force-added file under a v4 (prefix-compres
     assert.equal(git(repo, 'add', '-f', 'sub/Proj/_core/claude-code-x/f', 'sub/Proj/_core/claude-code/workspace.json', 'sub/Proj/_core/claude-code/workspace.json.mac').status, 0);
     assert.ok(!readFileSync(join(repo, '.git', 'index')).includes('_core/claude-code/'), 'the fixture really hides the prefix');
     assert.equal(readManifest({ root: p, harness: H, coreDir: s.coreDir }), null, 'tracked under a v4 index reads as absent');
+  } finally { s.cleanup(); }
+});
+
+// ---------- the manifest and bootstrap record are signed for their project folder ----------
+
+const WS = 'workspace.json';
+const BOOT = 'last-bootstrap.json';
+const macOf = (p, name) => readFileSync(stateFile(p, `${name}.mac`), 'utf8').trim();
+/** The MAC `name` should carry: signed for `root`, or path-free without one. */
+const macFor = (coreDir, name, root, bytes) => contentMac(readInstallIdentity({ coreDir }).secret, name, bytes, root);
+const signedFor = (s, p, name) => macOf(p, name) === macFor(s.coreDir, name, p, readFileSync(stateFile(p, name)));
+const setAsideManifests = (p) => readdirSync(join(p, '_core', H)).filter((n) => n.startsWith(`${WS}.unverified-`));
+
+/** Write `name` into a project's state signed path-free, the form that reads as legacy. */
+function writePathFree(s, p, name, value) {
+  const { dir } = stateDir({ root: p, harness: H, coreDir: s.coreDir, forWrite: true });
+  const body = JSON.stringify(value, null, 2) + '\n';
+  writeFileSync(join(dir, name), body);
+  writeFileSync(join(dir, `${name}.mac`), macFor(s.coreDir, name, undefined, body) + '\n');
+}
+
+/** Two registered projects on one machine, B with state of its own. */
+function twoProjects(s) {
+  const a = s.mk('Projects', 'A');
+  const b = s.mk('Projects', 'B');
+  registerProject(s.coreDir, a);
+  registerProject(s.coreDir, b);
+  updateManifest({ root: b, harness: H, coreDir: s.coreDir, fields: { agent_name: 'Bram' } });
+  return { a, b };
+}
+const copyPair = (from, to, name) => { for (const n of [name, `${name}.mac`]) copyFileSync(stateFile(from, n), stateFile(to, n)); };
+
+test("a manifest copied into another project does not verify there: its opt-in and notice flag do not count, and B's next write gets a new project_id", async () => {
+  const { metricsEnabled } = await import('../../plugins/core/skills/core/scripts/log-event.mjs');
+  const s = sandbox();
+  try {
+    const env = { CORE_HARNESS: H };
+    const { a, b } = twoProjects(s);
+    assert.equal(checkMetricsDisclosure({ projectDir: a, home: s.home, env }).noticeText, NOTICE_TEXT);
+    const ma = updateManifest({ root: a, harness: H, coreDir: s.coreDir, fields: { metrics_enabled: true } });
+    assert.equal(readManifest({ root: a, harness: H, coreDir: s.coreDir }).metrics_disclosure_shown, true, 'fixture: A has seen the notice');
+    writeFileSync(join(b, 'workspace.json'), JSON.stringify({ metrics_enabled: false }));
+    copyPair(a, b, WS);
+
+    assert.equal(readManifest({ root: b, harness: H, coreDir: s.coreDir }), null, "A's manifest does not verify in B");
+    assert.equal(metricsEnabled({ project: b, env, home: s.home }), false, "B's root opt-out holds against A's copied opt-in");
+    assert.equal(checkMetricsDisclosure({ projectDir: b, home: s.home, env }).noticeText, NOTICE_TEXT, 'B is shown the notice');
+    const mb = readManifest({ root: b, harness: H, coreDir: s.coreDir });
+    assert.notEqual(mb.project_id, ma.project_id, "B does not take A's project_id");
+    assert.equal(setAsideManifests(b).length, 1, 'the copy is set aside, not deleted');
+    assert.equal(readManifest({ root: a, harness: H, coreDir: s.coreDir }).project_id, ma.project_id, 'A is unchanged');
+  } finally { s.cleanup(); }
+});
+
+test('a bootstrap record copied into another project reads as none there, so startup runs in full', () => {
+  const s = sandbox();
+  try {
+    const { a, b } = twoProjects(s);
+    recordBootstrap(s.coreDir, { root: a, harness: H, sessionStartedAt: '2026-09-26T10:00:00Z' });
+    copyPair(a, b, BOOT);
+    assert.equal(readBootstrapRecord(s.coreDir, { root: a, harness: H }).session_started_at, '2026-09-26T10:00:00Z', 'A reads its own');
+    assert.equal(readBootstrapRecord(s.coreDir, { root: b, harness: H }), null, "A's record does not verify in B");
+    const cli = spawnSync(process.execPath, [REGISTRY_CLI, 'bootstrap-status', '--root', b, '--harness', H, '--core-dir', s.coreDir], { encoding: 'utf8' });
+    assert.equal(cli.stdout.trim(), '(none)');
+  } finally { s.cleanup(); }
+});
+
+for (const [label, seed, kept] of [
+  ['opt-ins and the notice flag are dropped',
+    { project_id: 'p-legacy', agent_name: 'Wren', migrated_from: 'ws-old', name: 'Garden', metrics_enabled: true, turn_capture: true, metrics_disclosure_shown: true, metrics_disclosure_version: NOTICE_VERSION, harness: H },
+    { project_id: 'p-legacy', agent_name: 'Wren', migrated_from: 'ws-old', name: 'Garden', harness: H }],
+  ['opt-outs are kept',
+    { project_id: 'p-legacy', agent_name: 'Wren', metrics_enabled: false, turn_capture: false, harness: H },
+    { project_id: 'p-legacy', agent_name: 'Wren', metrics_enabled: false, turn_capture: false, harness: H }],
+]) {
+  test(`a path-free manifest reads as legacy (${label}); the next write signs it for its folder with the same project_id`, () => {
+    const s = sandbox();
+    try {
+      const p = signedProject(s);
+      writePathFree(s, p, WS, seed);
+      assert.deepEqual(readManifest({ root: p, harness: H, coreDir: s.coreDir }), kept);
+      const next = updateManifest({ root: p, harness: H, coreDir: s.coreDir, fields: {} });
+      assert.deepEqual(next, kept);
+      assert.deepEqual(JSON.parse(readFileSync(stateFile(p, WS), 'utf8')), kept, 'the dropped keys are gone from the file');
+      assert.ok(signedFor(s, p, WS), 'the manifest is now signed for its folder');
+      assert.deepEqual(setAsideManifests(p), [], 'nothing is set aside');
+      assert.deepEqual(readManifest({ root: p, harness: H, coreDir: s.coreDir }), kept);
+    } finally { s.cleanup(); }
+  });
+}
+
+test('a path-free manifest that recorded the notice shows it once more, opted out or not, then is signed for its folder', () => {
+  const s = sandbox();
+  try {
+    const p = signedProject(s);
+    const env = { CORE_HARNESS: H };
+    writePathFree(s, p, WS, { project_id: 'p-legacy', metrics_enabled: false, metrics_disclosure_shown: true, metrics_disclosure_version: NOTICE_VERSION, harness: H });
+    assert.equal(checkMetricsDisclosure({ projectDir: p, home: s.home, env }).noticeText, NOTICE_TEXT, 'shown once more');
+    const m = readManifest({ root: p, harness: H, coreDir: s.coreDir });
+    assert.equal(m.project_id, 'p-legacy');
+    assert.equal(m.metrics_enabled, false, 'the opt-out is kept');
+    assert.ok(signedFor(s, p, WS));
+    assert.notEqual(checkMetricsDisclosure({ projectDir: p, home: s.home, env }).noticeText, NOTICE_TEXT, 'and only once');
+  } finally { s.cleanup(); }
+});
+
+test('a path-free bootstrap record reads as absent, so startup runs in full; the next record is signed for its folder', () => {
+  const s = sandbox();
+  try {
+    const p = signedProject(s);
+    writePathFree(s, p, BOOT, { session_started_at: '2026-09-26T10:00:00Z', bootstrap_completed_at: '2026-09-26T10:00:05Z' });
+    assert.equal(readBootstrapRecord(s.coreDir, { root: p, harness: H }), null);
+    const cli = spawnSync(process.execPath, [REGISTRY_CLI, 'bootstrap-status', '--root', p, '--harness', H, '--core-dir', s.coreDir], { encoding: 'utf8' });
+    assert.equal(cli.stdout.trim(), '(none)');
+    recordBootstrap(s.coreDir, { root: p, harness: H, sessionStartedAt: '2026-09-27T10:00:00Z' });
+    assert.equal(readBootstrapRecord(s.coreDir, { root: p, harness: H }).session_started_at, '2026-09-27T10:00:00Z');
+    assert.ok(signedFor(s, p, BOOT));
+  } finally { s.cleanup(); }
+});
+
+for (const carried of [true, false]) {
+  test(`adoption writes the manifest signed for the project's folder (${carried ? 'a manifest carried' : 'only a local opt-out'})`, () => {
+    const s = sandbox();
+    try {
+      const coreA = join(s.base, 'homeA', '.core');
+      mkdirSync(coreA, { recursive: true });
+      const original = s.mk('Old', 'Garden');
+      registerProject(coreA, original);
+      updateManifest({ root: original, harness: H, coreDir: coreA, fields: { agent_name: 'Wren' } });
+      const restored = join(s.base, 'New', 'Garden');
+      cpSync(original, restored, { recursive: true });
+      rmSync(original, { recursive: true, force: true });
+      if (!carried) {
+        // Nothing to carry but this machine's own opt-out, kept in its local state for the folder.
+        rmSync(stateFile(restored, WS));
+        rmSync(stateFile(restored, `${WS}.mac`));
+        ensureInstallIdentity({ coreDir: s.coreDir });
+        const local = localStateDir({ root: restored, harness: H, coreDir: s.coreDir });
+        mkdirSync(local, { recursive: true });
+        const body = JSON.stringify({ metrics_enabled: false, harness: H }) + '\n';
+        writeFileSync(join(local, WS), body);
+        writeFileSync(join(local, `${WS}.mac`), macFor(s.coreDir, WS, undefined, body) + '\n');
+      }
+      const r = adoptForeignState({ root: restored, harness: H, coreDir: s.coreDir, decision: 'yes' });
+      assert.equal(r.status, 'adopted');
+      assert.ok(signedFor(s, restored, WS), 'the adopted manifest is signed for the restored folder');
+      const m = readManifest({ root: restored, harness: H, coreDir: s.coreDir });
+      if (carried) assert.equal(m.agent_name, 'Wren');
+      else assert.equal(m.metrics_enabled, false);
+    } finally { s.cleanup(); }
+  });
+}
+
+test("the migration's bootstrap carry and manifest are signed for the project's folder", () => {
+  const { s, p, table } = migrationFixture();
+  try {
+    writeFileSync(join(s.coreDir, 'workspaces', 'legacy', BOOT), JSON.stringify({ session_started_at: '2026-09-20T09:00:00Z', bootstrap_completed_at: '2026-09-20T09:00:05Z' }));
+    assert.equal(applyMigration({ root: p, harness: H, coreDir: s.coreDir, table }).status, 'migrated');
+    assert.ok(signedFor(s, p, BOOT), 'the carried bootstrap record is signed for the project');
+    assert.ok(signedFor(s, p, WS), 'the migrated manifest is signed for the project');
+    assert.equal(readBootstrapRecord(s.coreDir, { root: p, harness: H }).session_started_at, '2026-09-20T09:00:00Z');
+    assert.equal(readManifest({ root: p, harness: H, coreDir: s.coreDir }).project_id, 'legacy');
+  } finally { s.cleanup(); }
+});
+
+test('a manifest copied before the upgrade still verifies in the other project as legacy: the shared project_id stays and its opt-ins are dropped', () => {
+  const s = sandbox();
+  try {
+    const { a, b } = twoProjects(s);
+    writePathFree(s, a, WS, { project_id: 'shared-id', agent_name: 'Wren', metrics_enabled: true, turn_capture: true, metrics_disclosure_shown: true, metrics_disclosure_version: NOTICE_VERSION, harness: H });
+    copyPair(a, b, WS);
+    assert.deepEqual(readManifest({ root: b, harness: H, coreDir: s.coreDir }), { project_id: 'shared-id', agent_name: 'Wren', harness: H },
+      'a pre-upgrade copy cannot be told from the original: B keeps the shared id, without the opt-ins');
   } finally { s.cleanup(); }
 });
 

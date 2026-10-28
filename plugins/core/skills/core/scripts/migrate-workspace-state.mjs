@@ -716,8 +716,8 @@ function fullMigration({ root, harness, coreDir, table, now, seen }) {
           // The legacy manifest is kept verbatim beside the live one, which is built from its fields.
           const to = join(target, name === 'workspace.json' ? LEGACY_MANIFEST : name);
           if (name === 'last-bootstrap.json') {
-            // A control file: carried over with its MAC so it verifies in the new layout.
-            writeSignedFile({ dir: target, name, body: readFileSync(from), coreDir, mode: 0o600 });
+            // A control file: carried over signed for this project's folder, so it verifies only here.
+            writeSignedFile({ dir: target, name, body: readFileSync(from), coreDir, mode: 0o600, root: real });
           } else {
             prepareDest([durable.dir, hot.dir], to);
             copyFileSync(from, to);
