@@ -4,12 +4,14 @@ import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, renameSync,
   cpSync, readdirSync, statSync, chmodSync, existsSync, realpathSync,
 } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { createHash, createHmac } from 'node:crypto';
 import {
   resolveProjectRoot, classifyRegistration, projectStateDir, ensureStateDir,
-  writeStamp, classifyStamp, ensureInstallIdentity, stampHmac, assertHarnessName,
+  writeStamp, classifyStamp, ensureInstallIdentity, stampHmac, assertHarnessName, stateDir, STATE_DIRNAME,
 } from '../../plugins/core/skills/core/scripts/project-state.mjs';
 // A junction needs no privilege on Windows, and it is what an unprivileged process can plant there.
 const DIR_LINK = process.platform === 'win32' ? 'junction' : 'dir';
@@ -481,6 +483,91 @@ test('old path and its parent both gone (unmounted drive, re-clone) asks instead
     const r = classifyStamp({ root: landed, harness: 'claude-code', coreDir: s.coreDir });
     assert.equal(r.status, 'ask');
     assert.equal(r.oldPath, p);
+  } finally { s.cleanup(); }
+});
+
+// ---------- something at the old path while a move is unfinished ----------
+
+/** A project stamped at Projects/P and renamed to Projects/Q, so its stamp still names P. `rows({ p, q })` are the registry rows. */
+function movedAway(s, rows) {
+  const p = mk(s.base, 'Projects', 'P');
+  writeStamp({ root: p, harness: 'claude-code', coreDir: s.coreDir });
+  const q = join(s.base, 'Projects', 'Q');
+  renameSync(p, q);
+  register(s.coreDir, rows({ p, q }));
+  return { p, q };
+}
+
+const verdictAt = (s, q) => classifyStamp({ root: q, harness: 'claude-code', coreDir: s.coreDir });
+
+test('a bare real folder at the old path, holding no harness state and named by no registry row, reads as moved', () => {
+  const s = sandbox();
+  try {
+    const { p, q } = movedAway(s, ({ q }) => [q]);
+    assert.equal(verdictAt(s, q).status, 'moved', 'control: nothing at the old path reads as moved');
+    mk(p);
+    writeFileSync(join(p, 'README.md'), 'a fresh clone\n');
+    mk(p, STATE_DIRNAME);
+    const r = verdictAt(s, q);
+    assert.equal(r.status, 'moved', 'a folder with no state for this harness at the old path is not the project');
+    assert.equal(r.oldPath, p);
+  } finally { s.cleanup(); }
+});
+
+test('something at the old path that a move cannot have left reads as copied: a link, a file, a folder holding harness state, a folder a registry row names, or an unreadable registry', () => {
+  const cases = {
+    link: ({ p }, s) => symlinkSync(mk(s.base, 'Elsewhere'), p, DIR_LINK),
+    file: ({ p }) => writeFileSync(p, 'not a folder\n'),
+    'harness state': ({ p }) => mk(p, STATE_DIRNAME, 'claude-code'),
+    'registry row': ({ p, q }, s) => { mk(p); register(s.coreDir, [p, q]); },
+    'unparseable registry': ({ p }, s) => { mk(p); writeFileSync(join(s.coreDir, 'projects.json'), '{ not json'); },
+  };
+  for (const [label, plant] of Object.entries(cases)) {
+    const s = sandbox();
+    try {
+      const at = movedAway(s, ({ q }) => [q]);
+      plant(at, s);
+      const r = verdictAt(s, at.q);
+      assert.equal(r.status, 'copied', label);
+      assert.equal(r.oldPath, at.p, label);
+    } finally { s.cleanup(); }
+  }
+});
+
+/** Run `fn` with `fs.lstatSync` replaced by `patched(original, path, ...rest)`, as every module importing node:fs sees it. */
+function withLstat(patched, fn) {
+  const original = fs.lstatSync;
+  fs.lstatSync = (path, ...rest) => patched(original, path, ...rest);
+  syncBuiltinESMExports();
+  try { return fn(); }
+  finally { fs.lstatSync = original; syncBuiltinESMExports(); }
+}
+
+test('a write that first reads copied and then finds the registry row moved carries the move instead of setting the state aside', () => {
+  const s = sandbox();
+  try {
+    const { p, q } = movedAway(s, ({ p, q }) => [p, q]);
+    mk(p);
+    const harnessDir = join(q, STATE_DIRNAME, 'claude-code');
+    const marker = join(harnessDir, '.migrating');
+    // The fence's look for a migration marker runs once, between the first look and the re-check:
+    // another session moves the registry row at that moment.
+    let first = null;
+    const events = [];
+    const r = withLstat((lstat, path, ...rest) => {
+      if (path === marker && first === null) {
+        first = verdictAt(s, q).status;
+        register(s.coreDir, [q]);
+      }
+      return lstat(path, ...rest);
+    }, () => stateDir({ root: q, harness: 'claude-code', coreDir: s.coreDir, forWrite: true, onEvent: (e) => events.push(e) }));
+    assert.equal(first, 'copied', 'fixture: the first look reads copied');
+    assert.equal(r.status, 'moved', JSON.stringify(r));
+    assert.equal(r.dir, harnessDir);
+    assert.equal(existsSync(join(harnessDir, 'superseded')), false, 'nothing is set aside');
+    assert.deepEqual(events.map((e) => e.kind), ['state-moved']);
+    assert.equal(events[0].oldPath, p);
+    assert.equal(verdictAt(s, q).status, 'verified', 'the stamp now names the new folder');
   } finally { s.cleanup(); }
 });
 

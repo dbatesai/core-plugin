@@ -608,13 +608,17 @@ export function repointMovedCache(projectDir, oldRoots) {
   const peek = readProjectCache(root);
   if (peek.status === CACHE_ABSENT) return { status: 'nothing-to-do', count: 0 };
   if (peek.status !== CACHE_CLEAN) return { status: 'held', count: 0, reason: `cache-${peek.status}` };
+  const oldRootOf = (key) => olds.find((o) => { const r = relative(o, key); return r && !isAbsolute(r) && r !== '..' && !r.startsWith('..' + sep); });
+  // With no key under an old root there is nothing to carry, so the lock is not taken: a cache
+  // already carried must not read held while another writer holds it.
+  if (!Object.keys(peek.files).some(oldRootOf)) return { status: 'nothing-to-do', count: 0 };
   let count = 0;
   try {
     withFileLock(join(dirname(cachePath), '.state-cache.lock'), () => {
       const cache = readProjectCache(root);
       if (cache.status !== CACHE_CLEAN) return;
       for (const key of Object.keys(cache.files)) {
-        const old = olds.find((o) => { const r = relative(o, key); return r && !isAbsolute(r) && r !== '..' && !r.startsWith('..' + sep); });
+        const old = oldRootOf(key);
         if (!old) continue;
         const next = join(root, relative(old, key));
         if (!own(cache.files, next)) cache.files[next] = cache.files[key];

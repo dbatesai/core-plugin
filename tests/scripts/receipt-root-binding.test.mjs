@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, realpathSync, renameSync, copyFileSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, realpathSync, renameSync, copyFileSync, statSync, cpSync, symlinkSync } from 'node:fs';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,7 @@ import { registerProject, touchProject, readProjects } from '../../plugins/core/
 import { applyMigration, checkLegacyDrift } from '../../plugins/core/skills/core/scripts/migrate-workspace-state.mjs';
 import { writeSignedFile, readSignedFileAt, repointMovedState, classifyStamp, updateManifest, readManifest } from '../../plugins/core/skills/core/scripts/project-state.mjs';
 import { acquireFileLock, releaseFileLock, currentLockFile } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
+import { appendRows } from '../../plugins/core/skills/core/scripts/capability-history.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../../plugins/core/skills/core/scripts/migrate-workspace-state.mjs', import.meta.url));
 const H = 'claude-code';
@@ -505,17 +506,124 @@ test('while a move is incomplete, touchProject writes last-active and updateMani
     const lock = acquireFileLock(lockFile, { extra: { session_id: 'test-close' } });
     assert.ok(lock.ok, 'fixture: the close lock is held');
     let touched, written;
+    const manifestEvents = [];
     try {
       touched = touchProject(s.coreDir, { root: m.now, harness: H, when: '2026-10-01T00:00:00.000Z' });
-      written = updateManifest({ root: m.now, harness: H, coreDir: s.coreDir, fields: { note: 'during' } });
+      written = updateManifest({ root: m.now, harness: H, coreDir: s.coreDir, fields: { note: 'during' }, onEvent: (e) => manifestEvents.push(e) });
     } finally { releaseFileLock(lockFile, lock.nonce); }
     assert.ok(touched.events.some((e) => e.kind === 'state-move-incomplete'), 'the move is waiting');
+    assert.deepEqual(manifestEvents.map((e) => e.kind), ['state-move-incomplete'], 'updateManifest passes the incomplete move to its caller');
     assert.equal(readFileSync(join(m.nowState, 'last-active'), 'utf8').trim(), '2026-10-01T00:00:00.000Z');
     assert.equal(written.project_id, projectId, 'the manifest keeps its id');
     assert.equal(written.note, 'during');
     assert.equal(readManifest({ root: m.now, harness: H, coreDir: s.coreDir }).agent_name, 'Plover');
     assert.equal(existsSync(join(m.nowState, 'superseded')), false, 'nothing is set aside');
     assert.deepEqual(readdirSync(m.nowState).filter((n) => n.includes('.unverified-')), [], 'no manifest is set aside as unverified');
+    nextTouchFinishes(s, m);
+  } finally { s.cleanup(); }
+});
+
+/** Run `fn` while another session holds the close lock of the project at `root`. */
+function closeLockHeld(root, fn) {
+  const lockFile = join(root, '_memories', '_close.lock');
+  const lock = acquireFileLock(lockFile, { extra: { session_id: 'test-close' } });
+  assert.ok(lock.ok, 'fixture: the close lock is held');
+  try { return fn(); } finally { releaseFileLock(lockFile, lock.nonce); }
+}
+
+/** An earlier pass carried the receipt to the new folder; the stamp still names the old one. */
+function receiptCarriedEarlier(s, m) {
+  const r = repointMovedState({ root: m.now, harness: H, coreDir: s.coreDir, oldPath: m.old });
+  assert.deepEqual(r.receipts, [{ folder: m.nowState, status: 'repointed', count: 1 }], 'fixture: the receipt was carried');
+  assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'moved', 'fixture: the move is not finished');
+}
+
+test('a receipt already carried for this folder reads already-current while another session holds the close lock, and the move completes', () => {
+  const s = sandbox();
+  try {
+    const m = movedWithReceipt(s, (old) => old);
+    receiptCarriedEarlier(s, m);
+    const before = m.bytes();
+    const touched = closeLockHeld(m.now, () => touchProject(s.coreDir, { root: m.now, harness: H }));
+    const ev = touched.events.find((e) => e.kind === 'state-moved');
+    assert.ok(ev, JSON.stringify(touched.events.map((e) => [e.kind, e.retry])));
+    assert.deepEqual(ev.repointed.receipts, [{ folder: m.nowState, status: 'already-current' }]);
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified');
+    assert.deepEqual(m.bytes(), before, 'the receipt pair is untouched');
+  } finally { s.cleanup(); }
+});
+
+test('control: a receipt already carried that git tracks still reads left-tracked with the close lock held', () => {
+  const s = sandbox();
+  try {
+    const m = movedWithReceipt(s, (old) => old);
+    receiptCarriedEarlier(s, m);
+    const git = (...args) => spawnSync('git', ['-C', m.now, ...args], { encoding: 'utf8' });
+    assert.equal(git('init', '-q').status, 0, 'fixture: git init');
+    assert.equal(git('add', '-f', `_core/${H}/${RECEIPT}`).status, 0, 'fixture: the receipt is in the index');
+    const touched = closeLockHeld(m.now, () => touchProject(s.coreDir, { root: m.now, harness: H }));
+    const ev = touched.events.find((e) => e.kind === 'state-moved');
+    assert.ok(ev, JSON.stringify(touched.events.map((e) => [e.kind, e.retry])));
+    assert.deepEqual(ev.repointed.receipts, [{ folder: m.nowState, status: 'left-tracked' }]);
+  } finally { s.cleanup(); }
+});
+
+test('while a move is incomplete, something at the old path that a move cannot have left makes the next write read copied and set the state aside', () => {
+  const cases = {
+    link: (s, m) => symlinkSync(s.mk('Elsewhere'), m.old, process.platform === 'win32' ? 'junction' : 'dir'),
+    'harness state': (s) => s.mk('Projects', 'Old', '_core', H),
+    'registry row': (s, m) => { s.mk('Projects', 'Old'); writeFileSync(join(s.coreDir, 'projects.json'), JSON.stringify([...readProjects(s.coreDir), { path: m.old }])); },
+  };
+  for (const [label, plant] of Object.entries(cases)) {
+    const s = sandbox();
+    try {
+      const m = movedWithReceipt(s, (old) => old);
+      const first = closeLockHeld(m.now, () => touchProject(s.coreDir, { root: m.now, harness: H }));
+      assert.ok(first.events.some((e) => e.kind === 'state-move-incomplete'), `${label}: fixture: the move is incomplete`);
+      plant(s, m);
+      const next = touchProject(s.coreDir, { root: m.now, harness: H });
+      const copied = next.events.find((e) => e.kind === 'state-copied');
+      assert.ok(copied, `${label}: ${JSON.stringify(next.events.map((e) => e.kind))}`);
+      assert.equal(next.events.some((e) => e.kind === 'state-moved'), false, `${label}: not a move`);
+      assert.ok(existsSync(join(copied.setAside, RECEIPT)), `${label}: the state is set aside unread`);
+    } finally { s.cleanup(); }
+  }
+});
+
+test('the whole _core copied to a new folder, the original deleted, reads as a move and the receipt is carried', () => {
+  const s = sandbox();
+  try {
+    const old = s.mk('Projects', 'Old');
+    registerProject(s.coreDir, old);
+    touchProject(s.coreDir, { root: old, harness: H });
+    const state = join(old, '_core', H);
+    writeSignedFile({ dir: state, name: RECEIPT, coreDir: s.coreDir, body: JSON.stringify({ complete: true, harness: H, root: old, live: 'legacy', superseded: [],
+      files: [{ from: join(s.coreDir, 'workspaces', 'legacy', 'notes.md'), to: join(state, 'notes.md'), sha256: '0'.repeat(64), length: 1 }] }, null, 2) + '\n' });
+    writeFileSync(join(state, 'notes.md'), 'n\n');
+    const now = s.mk('Projects', 'New');
+    cpSync(join(old, '_core'), join(now, '_core'), { recursive: true });
+    rmSync(old, { recursive: true, force: true });
+    registerProject(s.coreDir, now);
+    const touched = touchProject(s.coreDir, { root: now, harness: H });
+    const ev = touched.events.find((e) => e.kind === 'state-moved');
+    assert.ok(ev, JSON.stringify(touched.events.map((e) => e.kind)));
+    assert.equal(ev.oldPath, old);
+    const nowState = join(now, '_core', H);
+    assert.deepEqual(ev.repointed.receipts, [{ folder: nowState, status: 'repointed', count: 1 }]);
+    assert.equal(JSON.parse(readSignedFileAt({ dir: nowState, name: RECEIPT, coreDir: s.coreDir })).root, now);
+  } finally { s.cleanup(); }
+});
+
+test('capability history written while a move is incomplete lands in the project folder, nothing set aside and the stamp unchanged', () => {
+  const s = sandbox();
+  try {
+    const m = movedWithReceipt(s, (old) => old);
+    const out = closeLockHeld(m.now, () => appendRows({ root: m.now, harness: H }, [{ capability_id: 'probe', identity_status: 'confirmed', evidence: [] }],
+      { runner_version: 'test', schema_version: 1, session_id: 'test' }, { home: s.home }));
+    assert.equal(out.appended, 1);
+    assert.ok(out.path.startsWith(m.now + sep), `written under the project: ${out.path}`);
+    assert.deepEqual(readFileSync(join(m.nowState, 'stamp')), m.stampBytes, 'the stamp still names the old folder');
+    assert.equal(existsSync(join(m.nowState, 'superseded')), false, 'nothing is set aside');
     nextTouchFinishes(s, m);
   } finally { s.cleanup(); }
 });

@@ -11,7 +11,7 @@ import { registerProject, touchProject, settleState, recordBootstrap, readProjec
 import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp, readManifest, rebindMovedControlFiles, writeSignedFile, readSignedFileAt, sortMoveSteps, stateDir, retireMoveVia } from '../../plugins/core/skills/core/scripts/project-state.mjs';
 import { withFileLock, acquireFileLock, releaseFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
 import { checkMetricsDisclosure } from '../../plugins/core/skills/core/scripts/metrics-disclosure.mjs';
-import { stampFile, hashText, readProjectCache, projectCachePath } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
+import { stampFile, hashText, readProjectCache, projectCachePath, repointMovedCache } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
 
 const H = 'claude-code';
 const isWin = process.platform === 'win32';
@@ -526,6 +526,7 @@ test('a control file whose lock is held throws STATE_MOVE_CARRY_FAILED and leave
     assert.equal(err.cause?.code, 'LOCK_HELD');
     assert.deepEqual(readFileSync(m.stamp), m.stampBytes, 'the stamp bytes are unchanged');
     assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'moved', 'the move is still pending');
+    assert.deepEqual(readProjects(s.coreDir).map((e) => e.path), [m.now], 'the registry row moved before the re-sign');
     nothingSetAside(m.dir);
     cleanRerunFinishes(s, m.now);
   } finally { s.cleanup(); }
@@ -732,6 +733,8 @@ test('a move back to the original folder after a failed carry reads the original
     const b = join(s.base, 'Projects', 'B');
     failedHop(s, p, b, BOOT);
     renameSync(b, p);
+    // The failed hop already moved the registry row to B; startup registers the folder it runs in.
+    registerProject(s.coreDir, p);
     assert.equal(classifyStamp({ root: p, harness: H, coreDir: s.coreDir }).status, 'verified', 'precondition: the stamp names this folder');
     assert.equal(readManifest({ root: p, harness: H, coreDir: s.coreDir })?.project_id, projectId, 'the original manifest is read');
     touchProject(s.coreDir, { root: p, harness: H });
@@ -1136,6 +1139,28 @@ test('a cache held as cache-custody or cache-corrupt writes the stamp and lists 
     assert.deepEqual(readFileSync(stamp), stampBytes, 'the stamp still names the old folder');
     const again = touchProject(s.coreDir, { root: now, harness: H });
     assert.equal(again.events.find((e) => e.kind === 'state-moved')?.repointed.cache.status, 'repointed', 'the next pass carries the cache and completes the move');
+  } finally { s.cleanup(); }
+});
+
+test('a cache already carried takes no .state-cache.lock: with that lock held it reads nothing-to-do and the move completes', () => {
+  const s = sandbox();
+  try {
+    const { p } = seeded(s, 'Projects', 'Old');
+    const now = join(s.base, 'Projects', 'New');
+    renameSync(p, now);
+    registerProject(s.coreDir, now);
+    assert.deepEqual(repointMovedCache(now, [p]), { status: 'repointed', count: 1 }, 'fixture: an earlier pass carried the cache');
+    assert.equal(classifyStamp({ root: now, harness: H, coreDir: s.coreDir }).status, 'moved', 'fixture: the stamp still names the old folder');
+    const { direct, r } = withFileLock(join(dirname(projectCachePath(now)), '.state-cache.lock'), () => ({
+      direct: repointMovedCache(now, [p]),
+      r: touchProject(s.coreDir, { root: now, harness: H }),
+    }));
+    assert.deepEqual(direct, { status: 'nothing-to-do', count: 0 }, 'no key under the old root: the lock is not needed');
+    const ev = r.events.find((e) => e.kind === 'state-moved');
+    assert.ok(ev, JSON.stringify(r.events.map((e) => [e.kind, e.retry])));
+    assert.deepEqual(ev.repointed.cache, { status: 'nothing-to-do', count: 0 });
+    assert.equal(classifyStamp({ root: now, harness: H, coreDir: s.coreDir }).status, 'verified');
+    assert.deepEqual(Object.keys(readProjectCache(now).files), [join(now, 'PROJECT.md')], 'the carried key is kept');
   } finally { s.cleanup(); }
 });
 
