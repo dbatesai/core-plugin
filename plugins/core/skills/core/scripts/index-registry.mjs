@@ -48,7 +48,7 @@ import { isCliEntry } from './cli-entry.mjs';
 import {
   canonical, classifyRegistration, resolveProjectRoot, stateDir, detectStateHarness, updateManifest, readManifest, writeBootstrap, readBootstrap,
   classifyStamp, writeStamp, STATE_DIRNAME, settleStateFolderName, adoptionCandidate, adoptForeignState, projectMigrationFence, insideMigration, repointMovedState,
-  rebindMovedControlFiles,
+  carryMovedControlFiles, retireMoveVia,
 } from './project-state.mjs';
 
 /**
@@ -191,9 +191,10 @@ export function touchProject(coreDir, { root, harness = detectStateHarness(), wh
 
 /**
  * Settle a 'state-ask': the project's state verifies for a path whose folder and
- * parent are both gone. accept-move re-signs the manifest and bootstrap record for this
- * folder, re-stamps it here and moves the registry entry; a re-sign that fails throws
- * STATE_MOVE_CARRY_FAILED before the stamp, so the question stays open. fresh sets the
+ * parent are both gone. accept-move appends this folder to the move-via record, re-signs the
+ * manifest and bootstrap record for it, re-stamps it here, retires the record and moves the
+ * registry entry; a record append or re-sign that fails throws STATE_MOVE_CARRY_FAILED before
+ * the stamp, so the question stays open. fresh sets the
  * state aside unread under superseded/ and starts new.
  */
 export function settleState(coreDir, { root, harness = detectStateHarness(), decision } = {}) {
@@ -205,8 +206,9 @@ export function settleState(coreDir, { root, harness = detectStateHarness(), dec
   const fence = !insideMigration() && projectMigrationFence({ root: r, harness });
   if (fence) return { root: r, status: 'held', reason: fence, changed: false };
   if (decision === 'accept-move') {
-    const resigned = rebindMovedControlFiles({ real: r, harness, oldPath: verdict.oldPath, coreDir: core });
+    const { resigned, gen, dir } = carryMovedControlFiles({ real: r, harness, oldPath: verdict.oldPath, coreDir: core });
     writeStamp({ root: r, harness, coreDir: core });
+    retireMoveVia({ dir, gen });
     const repointed = repointMovedState({ root: r, harness, coreDir: core, oldPath: verdict.oldPath });
     recordMove(core, verdict.oldPath, r);
     return { root: r, status: 'moved', oldPath: verdict.oldPath, changed: true, repointed, resigned };
@@ -314,6 +316,10 @@ export function main(argv = process.argv.slice(2)) {
         for (const e of r.events) {
           const detail = e.setAside ? ` set aside unread at ${e.setAside}` : e.oldPath ? ` (was ${e.oldPath})` : e.dir ? ` (this machine: ${e.dir})` : '';
           process.stdout.write(`${e.kind}${detail}\n`);
+          // A control file the move could not carry is named, so the person knows it was not kept.
+          for (const row of e.resigned || []) {
+            if (row.status === 'unverified' || row.status === 'unreadable') process.stdout.write(`  ${row.name} not carried: ${row.status}${row.code ? ` (${row.code})` : ''}\n`);
+          }
         }
         return 0;
       }

@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, realpathSync, renameSync, cpSync, chmodSync, statSync } from 'node:fs';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
-import { registerProject, touchProject, settleState } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
+import { registerProject, touchProject, settleState, recordBootstrap, main as registryMain } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
 import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp, readManifest, rebindMovedControlFiles } from '../../plugins/core/skills/core/scripts/project-state.mjs';
 import { withFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
 import { checkMetricsDisclosure } from '../../plugins/core/skills/core/scripts/metrics-disclosure.mjs';
@@ -588,5 +588,271 @@ test('a re-sign that reads back as a path-free MAC over the same body throws STA
     assert.deepEqual(readFileSync(m.stamp), m.stampBytes, 'the stamp bytes are unchanged');
     assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'moved', 'the move is still pending');
     nothingSetAside(m.dir);
+  } finally { s.cleanup(); }
+});
+
+// ---------- a carry that did not finish, then another move ----------
+
+const VIA = 'move-via';
+
+/** A move-via record as the carry writes it: HMAC-SHA256 over ['core-move-via-v1', from, roots, gen]. */
+function viaRecord(coreDir, from, roots, gen = randomBytes(8).toString('hex')) {
+  const { secret } = readInstallIdentity({ coreDir });
+  return { from, roots, gen, mac: createHmac('sha256', secret).update(JSON.stringify(['core-move-via-v1', from, roots, gen])).digest('hex') };
+}
+const writeVia = (dir, rec) => writeFileSync(join(dir, VIA), JSON.stringify(rec) + '\n');
+const readVia = (dir) => { try { return JSON.parse(readFileSync(join(dir, VIA), 'utf8')); } catch { return null; } };
+
+/** Run `fn` with `fs.unlinkSync` replaced by `patched(original, path, ...rest)`. */
+function withUnlink(patched, fn) {
+  const original = fs.unlinkSync;
+  fs.unlinkSync = (path, ...rest) => patched(original, path, ...rest);
+  syncBuiltinESMExports();
+  try { return fn(); }
+  finally { fs.unlinkSync = original; syncBuiltinESMExports(); }
+}
+
+/** Run `fn` with the first rename onto `target` failing; returns the error `fn` throws and whether the rename was reached. */
+function failingRename(target, fn) {
+  let hit = 0;
+  const err = thrown(() => withRename((rename, from, to, ...rest) => {
+    if (to === target && !hit++) throw eio();
+    return rename(from, to, ...rest);
+  }, fn));
+  return { err, hit };
+}
+
+/** Move `from` to `to` and run the first write there with the MAC write for `name` failing: the carry stops before the stamp. */
+function failedHop(s, from, to, name) {
+  renameSync(from, to);
+  registerProject(s.coreDir, to);
+  const { err, hit } = failingRename(join(to, '_core', H, `${name}.mac`), () => touchProject(s.coreDir, { root: to, harness: H }));
+  assert.equal(hit, 1, `fixture: the ${name} re-sign was reached at ${to}`);
+  assert.equal(err?.code, 'STATE_MOVE_CARRY_FAILED');
+  assert.equal(err.file, name);
+}
+
+/** Copy `name` and its MAC from project `q` into `dir`. */
+function copyPair(q, dir, name) {
+  for (const n of [name, `${name}.mac`]) cpSync(join(q, '_core', H, n), join(dir, n));
+}
+
+test('a move whose bootstrap re-sign failed, then a second move, keeps the manifest signed for the root the first move reached', () => {
+  const s = sandbox();
+  try {
+    const { p } = seededBound(s, 'Projects', 'A');
+    const projectId = noticeSeen(s, p);
+    const b = join(s.base, 'Projects', 'B');
+    failedHop(s, p, b, BOOT);
+    const c = join(s.base, 'Projects', 'C');
+    renameSync(b, c);
+    registerProject(s.coreDir, c);
+    touchProject(s.coreDir, { root: c, harness: H });
+    assert.equal(readManifest({ root: c, harness: H, coreDir: s.coreDir })?.project_id, projectId, 'the manifest is read at the new root with its project_id');
+    recordBootstrap(s.coreDir, { root: c, harness: H, sessionStartedAt: null });
+    nothingSetAside(join(c, '_core', H));
+    identityKept(s, c, projectId);
+    assert.equal(existsSync(join(c, '_core', H, VIA)), false, 'the record is retired once the stamp lands');
+  } finally { s.cleanup(); }
+});
+
+test('the same two hops through accept-move keep the manifest', () => {
+  const s = sandbox();
+  try {
+    const { p } = seededBound(s, 'Drive', 'Projects', 'P');
+    const projectId = noticeSeen(s, p);
+    const b = join(s.base, 'B');
+    renameSync(p, b);
+    rmSync(join(s.base, 'Drive'), { recursive: true, force: true });
+    registerProject(s.coreDir, b);
+    const first = failingRename(join(b, '_core', H, `${BOOT}.mac`), () => settleState(s.coreDir, { root: b, harness: H, decision: 'accept-move' }));
+    assert.equal(first.hit, 1, 'fixture: the bootstrap re-sign was reached');
+    assert.equal(first.err?.code, 'STATE_MOVE_CARRY_FAILED');
+    const c = join(s.base, 'C');
+    renameSync(b, c);
+    registerProject(s.coreDir, c);
+    assert.equal(classifyStamp({ root: c, harness: H, coreDir: s.coreDir }).status, 'ask', 'precondition: the question is asked again');
+    settleState(s.coreDir, { root: c, harness: H, decision: 'accept-move' });
+    assert.equal(readManifest({ root: c, harness: H, coreDir: s.coreDir })?.project_id, projectId, 'the manifest is read at the new root with its project_id');
+    recordBootstrap(s.coreDir, { root: c, harness: H, sessionStartedAt: null });
+    nothingSetAside(join(c, '_core', H));
+    identityKept(s, c, projectId);
+  } finally { s.cleanup(); }
+});
+
+test('a stamp write that fails after both re-signs, then a second move: both files are signed for the final root', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const { err, hit } = failingRename(m.stamp, () => touchProject(s.coreDir, { root: m.now, harness: H }));
+    assert.equal(hit, 1, 'fixture: the stamp write was reached');
+    assert.equal(err?.code, 'STATE_MOVE_CARRY_FAILED');
+    const c = join(s.base, 'Projects', 'C');
+    renameSync(m.now, c);
+    registerProject(s.coreDir, c);
+    touchProject(s.coreDir, { root: c, harness: H });
+    for (const name of [WS, BOOT]) {
+      const { body, mac } = pair(c, name);
+      assert.equal(mac, boundMac(s.coreDir, name, body, c), `${name} is signed for the final root`);
+    }
+    assert.equal(existsSync(join(c, '_core', H, VIA)), false, 'the record is retired once the stamp lands');
+  } finally { s.cleanup(); }
+});
+
+test('two failed hops in a row, then a third move: both files are signed for the final root and the project keeps its id', () => {
+  const s = sandbox();
+  try {
+    const { p } = seededBound(s, 'Projects', 'A');
+    const projectId = noticeSeen(s, p);
+    const b = join(s.base, 'Projects', 'B');
+    const c = join(s.base, 'Projects', 'C');
+    const d = join(s.base, 'Projects', 'D');
+    failedHop(s, p, b, BOOT);   // the manifest is signed for B, the bootstrap record still for A
+    failedHop(s, b, c, WS);     // the manifest's re-sign for C fails: still signed for B
+    renameSync(c, d);
+    registerProject(s.coreDir, d);
+    touchProject(s.coreDir, { root: d, harness: H });
+    for (const name of [WS, BOOT]) {
+      const { body, mac } = pair(d, name);
+      assert.equal(mac, boundMac(s.coreDir, name, body, d), `${name} is signed for the final root`);
+    }
+    identityKept(s, d, projectId);
+  } finally { s.cleanup(); }
+});
+
+test('a move back to the original folder after a failed carry reads the original manifest and retires the record on the next write', () => {
+  const s = sandbox();
+  try {
+    const { p } = seededBound(s, 'Projects', 'A');
+    const projectId = noticeSeen(s, p);
+    const b = join(s.base, 'Projects', 'B');
+    failedHop(s, p, b, BOOT);
+    renameSync(b, p);
+    assert.equal(classifyStamp({ root: p, harness: H, coreDir: s.coreDir }).status, 'verified', 'precondition: the stamp names this folder');
+    assert.equal(readManifest({ root: p, harness: H, coreDir: s.coreDir })?.project_id, projectId, 'the original manifest is read');
+    touchProject(s.coreDir, { root: p, harness: H });
+    const dir = join(p, '_core', H);
+    assert.equal(existsSync(join(dir, VIA)), false, 'the record is gone after the next write');
+    for (const name of [WS, BOOT]) {
+      const { body, mac } = pair(p, name);
+      assert.equal(mac, boundMac(s.coreDir, name, body, p), `${name} is signed for this folder again`);
+    }
+    recordBootstrap(s.coreDir, { root: p, harness: H, sessionStartedAt: null });
+    nothingSetAside(dir);
+    identityKept(s, p, projectId);
+  } finally { s.cleanup(); }
+});
+
+test('a move-via write that fails throws STATE_MOVE_CARRY_FAILED before any MAC changes and reports the temp file it left; a rerun finishes', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const macs = { [WS]: pair(m.now, WS).mac, [BOOT]: pair(m.now, BOOT).mac };
+    const leftover = `.${VIA}.tmp-`;
+    const { err, hit } = withUnlink((unlink, path, ...rest) => {
+      if (String(path).includes(leftover)) throw eio();   // the temp file cannot be cleaned up either
+      return unlink(path, ...rest);
+    }, () => failingRename(join(m.dir, VIA), () => touchProject(s.coreDir, { root: m.now, harness: H })));
+    assert.equal(hit, 1, 'fixture: the move-via write was reached');
+    assert.equal(err?.code, 'STATE_MOVE_CARRY_FAILED');
+    assert.equal(err.file, VIA);
+    assert.ok(Array.isArray(err.written) && err.written.some((n) => n.startsWith(leftover)), 'the temp file left behind is reported');
+    for (const name of [WS, BOOT]) assert.equal(pair(m.now, name).mac, macs[name], `${name}: the MAC is unchanged`);
+    assert.deepEqual(readFileSync(m.stamp), m.stampBytes, 'the stamp bytes are unchanged');
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'moved', 'the move is still pending');
+    nothingSetAside(m.dir);
+    cleanRerunFinishes(s, m.now);
+  } finally { s.cleanup(); }
+});
+
+test('a record whose from is not the stamp path is ignored, in the moved and the verified state', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const elsewhere = s.mk('Projects', 'Elsewhere');
+    writeVia(m.dir, viaRecord(s.coreDir, join(s.base, 'Projects', 'Other'), [elsewhere]));
+    bindTo(s.coreDir, m.dir, WS, elsewhere);
+    assert.equal(readManifest({ root: m.now, harness: H, coreDir: s.coreDir }), null, 'moved: a record for another stamp path is not honored');
+    const r = touchProject(s.coreDir, { root: m.now, harness: H });
+    assert.deepEqual(r.events.find((e) => e.kind === 'state-moved').resigned[0], { name: WS, status: 'unverified' });
+    writeVia(m.dir, viaRecord(s.coreDir, m.p, [elsewhere]));
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified');
+    assert.equal(readManifest({ root: m.now, harness: H, coreDir: s.coreDir }), null, 'verified: a record naming the old stamp path is not honored');
+  } finally { s.cleanup(); }
+});
+
+test('negative control: a pair signed for an unrelated registered project reads unverified mid-move and is set aside', () => {
+  const s = sandbox();
+  try {
+    const { p: q } = seededBound(s, 'Projects', 'Q');
+    const { p } = seededBound(s, 'Projects', 'A');
+    const b = join(s.base, 'Projects', 'B');
+    failedHop(s, p, b, BOOT);
+    copyPair(q, join(b, '_core', H), WS);
+    assert.equal(readManifest({ root: b, harness: H, coreDir: s.coreDir }), null, 'the other project\'s manifest does not verify here');
+    const c = join(s.base, 'Projects', 'C');
+    renameSync(b, c);
+    registerProject(s.coreDir, c);
+    const r = touchProject(s.coreDir, { root: c, harness: H });
+    assert.deepEqual(r.events.find((e) => e.kind === 'state-moved').resigned[0], { name: WS, status: 'unverified' });
+    recordBootstrap(s.coreDir, { root: c, harness: H, sessionStartedAt: null });
+    assert.equal(readdirSync(join(c, '_core', H)).filter((n) => n.startsWith(`${WS}.unverified-`)).length, 1, 'it is set aside');
+  } finally { s.cleanup(); }
+});
+
+test('negative control: an unsigned or tampered record naming an unrelated registered project does not make its pair verify', () => {
+  const s = sandbox();
+  try {
+    const { p: q } = seededBound(s, 'Projects', 'Q');
+    const m = movedBound(s);
+    copyPair(q, m.dir, WS);
+    const { mac: _mac, ...unsigned } = viaRecord(s.coreDir, m.p, [q]);
+    const tampered = { ...viaRecord(s.coreDir, m.p, [m.now]), roots: [q] };
+    for (const [label, rec] of [['unsigned', unsigned], ['tampered', tampered]]) {
+      writeVia(m.dir, rec);
+      assert.equal(readManifest({ root: m.now, harness: H, coreDir: s.coreDir }), null, `${label}: the pair still reads unverified`);
+    }
+    const r = touchProject(s.coreDir, { root: m.now, harness: H });
+    assert.deepEqual(r.events.find((e) => e.kind === 'state-moved').resigned[0], { name: WS, status: 'unverified' });
+  } finally { s.cleanup(); }
+});
+
+test('touch names a carried file that read unverified', () => {
+  const s = sandbox();
+  try {
+    const { p: q } = seededBound(s, 'Projects', 'Q');
+    const m = movedBound(s);
+    copyPair(q, m.dir, WS);
+    let out = '';
+    const write = process.stdout.write;
+    process.stdout.write = (chunk) => { out += chunk; return true; };
+    let code;
+    try { code = registryMain(['touch', '--root', m.now, '--harness', H, '--core-dir', s.coreDir]); }
+    finally { process.stdout.write = write; }
+    assert.equal(code, 0);
+    assert.match(out, /state-moved/);
+    assert.match(out, /workspace\.json[^\n]*unverified/, 'the file left unverified is named');
+  } finally { s.cleanup(); }
+});
+
+test('cleanup leaves a record another attempt appended after this one took its snapshot', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    let seen = null;
+    let other = null;
+    let hit = 0;
+    withRename((rename, from, to, ...rest) => {
+      if (to === m.stamp && !hit++) {
+        seen = readVia(m.dir);
+        other = viaRecord(s.coreDir, m.p, [m.now, join(s.base, 'Projects', 'Elsewhere')]);
+        writeVia(m.dir, other);
+      }
+      return rename(from, to, ...rest);
+    }, () => touchProject(s.coreDir, { root: m.now, harness: H }));
+    assert.equal(hit, 1, 'fixture: the stamp write was reached');
+    assert.ok(seen && seen.from === m.p && seen.roots.includes(m.now), 'fixture: this attempt\'s record is in place before the stamp');
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified');
+    assert.deepEqual(readVia(m.dir), other, 'the newer record is left for the attempt that wrote it');
   } finally { s.cleanup(); }
 });
