@@ -1,17 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, realpathSync, renameSync, cpSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, realpathSync, renameSync, cpSync, chmodSync, statSync } from 'node:fs';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { registerProject, touchProject, settleState } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
-import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp, readManifest } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp, readManifest, rebindMovedControlFiles } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { withFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
 import { checkMetricsDisclosure } from '../../plugins/core/skills/core/scripts/metrics-disclosure.mjs';
 import { stampFile, hashText, readProjectCache, projectCachePath } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
 
 const H = 'claude-code';
+const isWin = process.platform === 'win32';
+const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
 const ENV = { CORE_HARNESS: H };
 
 function sandbox() {
@@ -158,10 +161,10 @@ test('a pin that names a folder outside the old root is left as it was and repor
 const WS = 'workspace.json';
 const BOOT = 'last-bootstrap.json';
 
-/** The MAC of `name` signed together with `root`: HMAC-SHA256 over [name, root, base64(bytes)]. */
+/** The MAC of `name` signed together with `root`: HMAC-SHA256 over the JSON array ['core-signed-state-file-v1', name, root, base64(bytes)]. */
 function boundMac(coreDir, name, bytes, root) {
   const { secret } = readInstallIdentity({ coreDir });
-  return createHmac('sha256', secret).update(JSON.stringify([name, root, Buffer.from(bytes).toString('base64')])).digest('hex');
+  return createHmac('sha256', secret).update(JSON.stringify(['core-signed-state-file-v1', name, root, Buffer.from(bytes).toString('base64')])).digest('hex');
 }
 
 /** Sign `name` in `dir` for `root`, keeping its body. */
@@ -443,5 +446,128 @@ test('a move with a path-free manifest and no bootstrap record completes and lea
     assert.deepEqual(pair(now, WS), before, 'the path-free manifest is not re-signed');
     assert.equal(existsSync(join(now, '_core', H, BOOT)), false);
     assert.equal(classifyStamp({ root: now, harness: H, coreDir: s.coreDir }).status, 'verified');
+  } finally { s.cleanup(); }
+});
+
+// ---------- a control file that cannot be read ----------
+
+/** Turn the bootstrap record in `dir` into a folder of the same name; its old MAC stays beside it. */
+function bootstrapAsFolder(dir) {
+  const file = join(dir, BOOT);
+  rmSync(file);
+  mkdirSync(file);
+  return file;
+}
+
+test('a moved project whose bootstrap record is a folder completes the move and reports the record unreadable', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const boot = bootstrapAsFolder(m.dir);
+    const r = touchProject(s.coreDir, { root: m.now, harness: H });
+    const ev = r.events.find((e) => e.kind === 'state-moved');
+    assert.ok(ev, 'the move completes');
+    assert.deepEqual(ev.resigned, [{ name: WS, status: 're-signed' }, { name: BOOT, status: 'unreadable', code: 'EISDIR' }]);
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified', 'the stamp advanced');
+    assert.ok(statSync(boot).isDirectory(), 'the folder is left as found');
+    const { body, mac } = pair(m.now, WS);
+    assert.equal(mac, boundMac(s.coreDir, WS, body, m.now), 'the readable manifest is signed for the new root');
+    nothingSetAside(m.dir);
+  } finally { s.cleanup(); }
+});
+
+test('a moved project whose bootstrap record cannot be opened (mode 000) completes the move and reports the record unreadable', { skip: isWin ? 'file modes do not restrict reads on Windows' : false }, (t) => {
+  const s = sandbox();
+  let boot = null;
+  try {
+    const m = movedBound(s);
+    boot = join(m.dir, BOOT);
+    chmodSync(boot, 0o000);
+    if (isRoot || thrown(() => readFileSync(boot)) === null) return t.skip('mode 000 does not stop this user reading the file');
+    const r = touchProject(s.coreDir, { root: m.now, harness: H });
+    const ev = r.events.find((e) => e.kind === 'state-moved');
+    assert.ok(ev, 'the move completes');
+    assert.deepEqual(ev.resigned, [{ name: WS, status: 're-signed' }, { name: BOOT, status: 'unreadable', code: 'EACCES' }]);
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified', 'the stamp advanced');
+    nothingSetAside(m.dir);
+  } finally { if (boot) try { chmodSync(boot, 0o644); } catch { /* gone */ } s.cleanup(); }
+});
+
+test('a control file whose lock is held throws STATE_MOVE_CARRY_FAILED and leaves the stamp; the move finishes once the lock is free', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const err = withFileLock(join(m.dir, `${WS}.lock`), () => thrown(() => touchProject(s.coreDir, { root: m.now, harness: H })));
+    assert.equal(err?.code, 'STATE_MOVE_CARRY_FAILED');
+    assert.equal(err.file, WS);
+    assert.equal(err.cause?.code, 'LOCK_HELD');
+    assert.deepEqual(readFileSync(m.stamp), m.stampBytes, 'the stamp bytes are unchanged');
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'moved', 'the move is still pending');
+    nothingSetAside(m.dir);
+    cleanRerunFinishes(s, m.now);
+  } finally { s.cleanup(); }
+});
+
+test('a control file whose read fails with EIO throws STATE_MOVE_CARRY_FAILED and leaves the stamp; a clean rerun finishes', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const boot = join(m.dir, BOOT);
+    let hit = 0;
+    const err = thrown(() => withReadFile((read, path, ...rest) => {
+      if (String(path) === boot && !hit++) throw eio();
+      return read(path, ...rest);
+    }, () => touchProject(s.coreDir, { root: m.now, harness: H })));
+    assert.equal(hit, 1, 'fixture: the bootstrap record read was reached');
+    assert.equal(err?.code, 'STATE_MOVE_CARRY_FAILED');
+    assert.equal(err.file, BOOT);
+    assert.deepEqual(readFileSync(m.stamp), m.stampBytes, 'the stamp bytes are unchanged');
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'moved', 'the move is still pending');
+    cleanRerunFinishes(s, m.now);
+  } finally { s.cleanup(); }
+});
+
+// ---------- the re-sign signs the canonical spelling of the root ----------
+
+test('a re-sign given a non-canonical spelling of the new root signs and reads back for the canonical root', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const { oldPath } = classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir });
+    assert.equal(oldPath, m.p, 'precondition: the stamp names the old path');
+    const out = rebindMovedControlFiles({ real: m.now + sep, harness: H, oldPath, coreDir: s.coreDir });
+    assert.deepEqual(out, [{ name: WS, status: 're-signed' }, { name: BOOT, status: 're-signed' }]);
+    for (const name of [WS, BOOT]) {
+      const { body, mac } = pair(m.now, name);
+      assert.equal(mac, boundMac(s.coreDir, name, body, m.now), `${name} is signed for the canonical root`);
+    }
+  } finally { s.cleanup(); }
+});
+
+// ---------- the re-sign is confirmed only by the bound form ----------
+
+test('a re-sign that reads back as a path-free MAC over the same body throws STATE_MOVE_CARRY_FAILED and leaves the stamp', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const mac = join(m.dir, `${WS}.mac`);
+    const { secret } = readInstallIdentity({ coreDir: s.coreDir });
+    const pathFree = createHmac('sha256', secret).update(JSON.stringify([WS, readFileSync(join(m.dir, WS)).toString('base64')])).digest('hex');
+    let hit = 0;
+    const err = thrown(() => withRename((rename, from, to, ...rest) => {
+      if (to === mac && !hit++) {
+        fs.unlinkSync(from);
+        writeFileSync(to, pathFree + '\n');   // the sidecar lands holding the path-free MAC of the same body
+        return undefined;
+      }
+      return rename(from, to, ...rest);
+    }, () => touchProject(s.coreDir, { root: m.now, harness: H })));
+    assert.equal(hit, 1, 'fixture: the MAC write was reached');
+    assert.equal(err?.code, 'STATE_MOVE_CARRY_FAILED');
+    assert.equal(err.file, WS);
+    assert.equal(err.cause?.code, 'MAC_READBACK');
+    assert.deepEqual(readFileSync(m.stamp), m.stampBytes, 'the stamp bytes are unchanged');
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'moved', 'the move is still pending');
+    nothingSetAside(m.dir);
   } finally { s.cleanup(); }
 });

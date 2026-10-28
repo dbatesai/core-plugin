@@ -615,14 +615,24 @@ export function stateDir({ root, harness, kind = 'durable', coreDir = defaultCor
 
 const MAC_SUFFIX = '.mac';
 
+const SIGNED_STATE_DOMAIN = 'core-signed-state-file-v1';
+
 /**
- * The MAC of a signed file. With `root`, the project folder is signed too, so the pair verifies
- * only for that folder; without it, the path-free form verifies wherever the pair is copied. The
- * two forms sign arrays of different lengths, so one can never pass as the other.
+ * The MAC of a signed file: HMAC-SHA256 over a JSON array. With `root`, the array is
+ * [SIGNED_STATE_DOMAIN, rel, root, base64(bytes)], so the pair verifies only for that folder; without
+ * it, the path-free form [rel, base64(bytes)] verifies wherever the pair is copied. The domain string
+ * keeps the root-bound input from ever matching another three-string MAC input such as the stamp's,
+ * and the two forms sign arrays of different lengths, so one can never pass as the other. `root` is
+ * signed exactly as given.
  */
 export function contentMac(secret, rel, bytes, root) {
   const b64 = Buffer.from(bytes).toString('base64');
-  return createHmac('sha256', secret).update(JSON.stringify(root == null ? [rel, b64] : [rel, root, b64])).digest('hex');
+  return createHmac('sha256', secret).update(JSON.stringify(root == null ? [rel, b64] : [SIGNED_STATE_DOMAIN, rel, root, b64])).digest('hex');
+}
+
+/** The root-bound MAC of a signed file for the canonical spelling of `root`; every bound write and `bound` check uses it. */
+function boundMac(secret, rel, bytes, root) {
+  return contentMac(secret, rel, bytes, canonical(root));
 }
 
 /** Names under _core/<harness>/ that git tracks at `root`; empty outside a repo or without git. */
@@ -691,7 +701,7 @@ export function writeSignedFile({ dir, name, body, coreDir = defaultCoreDir(), m
   const file = join(dir, name);
   atomicWriteFileSync(file, body);
   if (mode) { try { chmodSync(file, mode); } catch { /* Windows: mode is advisory */ } }
-  atomicWriteFileSync(`${file}${MAC_SUFFIX}`, contentMac(secret, name, body, root == null ? undefined : canonical(root)) + '\n');
+  atomicWriteFileSync(`${file}${MAC_SUFFIX}`, (root == null ? contentMac(secret, name, body) : boundMac(secret, name, body, root)) + '\n');
   return file;
 }
 
@@ -730,7 +740,7 @@ const pathFreeForm = (secret, name) => (bytes) => [['path-free', contentMac(secr
 const rootBoundForms = (secret, name, root, oldPath) => {
   const real = canonical(root);
   return (bytes) => [
-    ['bound', contentMac(secret, name, bytes, real)],
+    ['bound', boundMac(secret, name, bytes, real)],
     ...(typeof oldPath === 'string' && oldPath !== real ? [['old-root', contentMac(secret, name, bytes, oldPath)]] : []),
     ['legacy', contentMac(secret, name, bytes)],
   ];
@@ -796,39 +806,57 @@ function moveCarryFailed(file, real, cause) {
   return Object.assign(new Error(`the move to ${real} could not carry ${file}: ${cause?.code || cause?.message || cause}`), { code: 'STATE_MOVE_CARRY_FAILED', file, cause });
 }
 
+// Read errors that another attempt cannot clear: the file stays as found and the move goes on without it.
+const UNREADABLE_CODES = new Set(['EISDIR', 'EACCES', 'EPERM', 'ENOTDIR', 'ELOOP']);
+
 /**
  * Re-sign a moved project's manifest and bootstrap record for its new root, before the stamp is
- * rewritten. Each file is looked at first without its lock: one that is absent, path-free, already
- * signed for `real`, or signed for no root this move knows is left as it is and its lock is not
- * taken. A file signed for `oldPath` (the stamp's path exactly as written) gets a new MAC under the
- * file's own lock, which the manifest and bootstrap writers take too; the body is never rewritten.
- * The pair is then read back for `real` in the project folder itself, never through routing.
+ * rewritten. `real` is signed and read back in its canonical spelling. Each file is looked at first
+ * without its lock: one that is absent, path-free, already signed for the root, or signed for no root
+ * this move knows is left as it is and its lock is not taken. A file signed for `oldPath` (the stamp's
+ * path exactly as written) gets a new MAC under the file's own lock, which the manifest and bootstrap
+ * writers take too; the body is never rewritten. The pair is then read back in the project folder
+ * itself, never through routing, and counts as re-signed only when it verifies in the bound form for
+ * the root with the same bytes.
  *
- * Throws STATE_MOVE_CARRY_FAILED naming the file when it cannot be read, written or read back, so
- * the caller leaves the stamp as it is and the move is tried again. A lock that cannot be released
- * after a write that reads back is reported as `lock: release-failed: <lock>`.
- * @returns {{name: string, status: 're-signed'|'already-current'|'legacy'|'absent'|'unverified', lock?: string}[]}
+ * A file that cannot be read for a reason another attempt cannot clear (a folder in its place, no
+ * read permission, a broken path) is reported `unreadable` with the error code, left as found, and
+ * the move goes on. Throws STATE_MOVE_CARRY_FAILED naming the file when any other read fails, its lock
+ * is held, or its MAC cannot be written or read back, so the caller leaves the stamp as it is and the
+ * move is tried again. A lock that cannot be released after a write that reads back is reported as
+ * `lock: release-failed: <lock>`.
+ * @returns {{name: string, status: 're-signed'|'already-current'|'legacy'|'absent'|'unverified'|'unreadable', code?: string, lock?: string}[]}
  */
 export function rebindMovedControlFiles({ real, harness, oldPath, coreDir = defaultCoreDir() }) {
-  const dir = join(real, STATE_DIRNAME, assertHarnessName(harness));
+  const root = canonical(real);
+  const dir = join(root, STATE_DIRNAME, assertHarnessName(harness));
   const identity = readInstallIdentity({ coreDir });
   const out = [];
   for (const name of MOVE_CARRY_FILES) {
     const file = join(dir, name);
-    const look = () => (identity ? readMacPair(file, rootBoundForms(identity.secret, name, real, oldPath), { throwReadErrors: true }) : null);
+    // A read error another attempt cannot clear comes back as an `unreadable` row; any other is thrown.
+    const look = () => {
+      try { return { hit: identity ? readMacPair(file, rootBoundForms(identity.secret, name, root, oldPath), { throwReadErrors: true }) : null }; }
+      catch (e) { if (UNREADABLE_CODES.has(e?.code)) return { row: { name, status: 'unreadable', code: e.code } }; throw e; }
+    };
     const statusOf = (hit) => (hit ? (hit.form === 'bound' ? 'already-current' : hit.form) : (existsSync(file) ? 'unverified' : 'absent'));
-    const readsBack = (bytes) => readRootBoundFileAt({ dir, name, root: real, coreDir })?.text === bytes.toString('utf8');
-    let hit;
-    try { hit = look(); } catch (e) { throw moveCarryFailed(name, real, e); }
-    if (hit?.form !== 'old-root') { out.push({ name, status: statusOf(hit) }); continue; }
+    const readsBack = (bytes) => {
+      const back = readMacPair(file, (b) => [['bound', boundMac(identity.secret, name, b, root)]]);
+      return back !== null && Buffer.compare(back.bytes, bytes) === 0;
+    };
+    let first;
+    try { first = look(); } catch (e) { throw moveCarryFailed(name, root, e); }
+    if (first.row) { out.push(first.row); continue; }
+    if (first.hit?.form !== 'old-root') { out.push({ name, status: statusOf(first.hit) }); continue; }
     let signed = null;
     try {
       out.push(withFileLock(`${file}.lock`, () => {
         const now = look();
-        if (now?.form !== 'old-root') return { name, status: statusOf(now) };
-        atomicWriteFileSync(`${file}${MAC_SUFFIX}`, contentMac(identity.secret, name, now.bytes, real) + '\n');
-        signed = now.bytes;
-        if (!readsBack(signed)) throw Object.assign(new Error(`${name} did not read back signed for ${real}`), { code: 'MAC_READBACK' });
+        if (now.row) return now.row;
+        if (now.hit?.form !== 'old-root') return { name, status: statusOf(now.hit) };
+        atomicWriteFileSync(`${file}${MAC_SUFFIX}`, boundMac(identity.secret, name, now.hit.bytes, root) + '\n');
+        signed = now.hit.bytes;
+        if (!readsBack(signed)) throw Object.assign(new Error(`${name} did not read back signed for ${root}`), { code: 'MAC_READBACK' });
         return { name, status: 're-signed' };
       }));
     } catch (e) {
@@ -837,7 +865,7 @@ export function rebindMovedControlFiles({ real, harness, oldPath, coreDir = defa
         out.push({ ...e.operationResult, lock: `release-failed: ${e.lockPath}` });
         continue;
       }
-      throw moveCarryFailed(name, real, e);
+      throw moveCarryFailed(name, root, e);
     }
   }
   return out;

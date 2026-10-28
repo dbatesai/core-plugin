@@ -626,6 +626,53 @@ test('a root-bound MAC verifies only for the root it names; the path-free form r
   } finally { s.cleanup(); }
 });
 
+// A fixed secret, name, root and body, so a change to either MAC layout shows up as a changed vector.
+const VECTOR = {
+  secret: Buffer.from('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f', 'hex'),
+  name: 'workspace.json',
+  root: '/Projects/P',
+  body: '{"project_id":"abc"}\n',
+};
+const BOUND_VECTOR_MAC = 'c836ef649d423a79f6efc41617ead9ba83d9472c1b69935c2b7622d20965e1e2';
+const LEGACY_VECTOR_MAC = '207972555b71e56244fe995b4d35d1b439a0654cd8c4a3d26960e868b3864b74';
+
+test('the root-bound MAC is HMAC-SHA256 over the JSON array [domain, name, root, base64(bytes)] with domain core-signed-state-file-v1', async () => {
+  const ps = await import(PS_MODULE);
+  const { secret, name, root, body } = VECTOR;
+  const b64 = Buffer.from(body).toString('base64');
+  const layout = JSON.stringify(['core-signed-state-file-v1', name, root, b64]);
+  assert.equal(layout, '["core-signed-state-file-v1","workspace.json","/Projects/P","eyJwcm9qZWN0X2lkIjoiYWJjIn0K"]');
+  const want = createHmac('sha256', secret).update(layout).digest('hex');
+  assert.equal(want, BOUND_VECTOR_MAC, 'the frozen vector');
+  assert.equal(ps.contentMac(secret, name, body, root), want);
+  assert.notEqual(ps.contentMac(secret, name, body, root),
+    createHmac('sha256', secret).update(JSON.stringify([name, root, b64])).digest('hex'),
+    'the three-string form, the shape of a stamp MAC, is not the bound MAC');
+});
+
+test('the path-free MAC is HMAC-SHA256 over the JSON array [name, base64(bytes)], and a pair signed that way still reads as legacy', async () => {
+  const ps = await import(PS_MODULE);
+  const { secret, name, body } = VECTOR;
+  const layout = JSON.stringify([name, Buffer.from(body).toString('base64')]);
+  const want = createHmac('sha256', secret).update(layout).digest('hex');
+  assert.equal(want, LEGACY_VECTOR_MAC, 'the frozen vector');
+  assert.equal(ps.contentMac(secret, name, body), want);
+
+  const s = sandbox();
+  try {
+    const harness = 'claude-code';
+    const p = mk(s.base, 'Projects', 'L');
+    register(s.coreDir, [p]);
+    writeStamp({ root: p, harness, coreDir: s.coreDir });
+    const { secret: installSecret } = ensureInstallIdentity({ coreDir: s.coreDir });
+    const dir = join(p, '_core', harness);
+    writeFileSync(join(dir, name), body);
+    writeFileSync(join(dir, `${name}.mac`), createHmac('sha256', installSecret).update(layout).digest('hex') + '\n');
+    assert.deepEqual(ps.readRootBoundFileAt({ dir, name, root: p, coreDir: s.coreDir }), { text: body, form: 'legacy' });
+    assert.equal(ps.readSignedFile({ root: p, harness, name, coreDir: s.coreDir }), body);
+  } finally { s.cleanup(); }
+});
+
 test('while the stamp says moved, a file bound to the stamp\'s old path verifies before any write', async () => {
   const ps = await import(PS_MODULE);
   const s = sandbox();
@@ -671,8 +718,8 @@ test('a case-only rename re-signs a file bound to the old spelling', async (t) =
     register(s.coreDir, [p]);
     updateManifest({ root: p, harness, coreDir: s.coreDir, fields: { agent_name: 'Plover' } });
     const { secret } = ensureInstallIdentity({ coreDir: s.coreDir });
-    // HMAC-SHA256 over [name, root, base64(bytes)], computed here, independent of the signer
-    const bound = (bytes, root) => createHmac('sha256', secret).update(JSON.stringify([name, root, Buffer.from(bytes).toString('base64')])).digest('hex');
+    // HMAC-SHA256 over the JSON array ['core-signed-state-file-v1', name, root, base64(bytes)], computed here, independent of the signer
+    const bound = (bytes, root) => createHmac('sha256', secret).update(JSON.stringify(['core-signed-state-file-v1', name, root, Buffer.from(bytes).toString('base64')])).digest('hex');
     const file = join(p, '_core', harness, name);
     const body = readFileSync(file);
     writeFileSync(`${file}.mac`, bound(body, p) + '\n');
