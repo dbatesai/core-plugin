@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { registerProject, touchProject, settleState, recordBootstrap, readProjects, main as registryMain } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
-import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp, readManifest, rebindMovedControlFiles, writeSignedFile, readSignedFileAt, sortMoveSteps, stateDir } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp, readManifest, rebindMovedControlFiles, writeSignedFile, readSignedFileAt, sortMoveSteps, stateDir, retireMoveVia } from '../../plugins/core/skills/core/scripts/project-state.mjs';
 import { withFileLock, acquireFileLock, releaseFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
 import { checkMetricsDisclosure } from '../../plugins/core/skills/core/scripts/metrics-disclosure.mjs';
 import { stampFile, hashText, readProjectCache, projectCachePath } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
@@ -894,19 +894,73 @@ function movedWrite(s, m) {
   return ev;
 }
 
-test('a move-via record git tracks adds no root to a move: the carry writes a record of its own and reports the one it skipped', () => {
+test('a move-via record git tracks adds no root to a move and is never rewritten: the move goes on without one and reports it skipped, not written', () => {
   const s = sandbox();
   try {
     const m = movedBound(s);
     const b = viaThroughB(s, m.now, m.dir, m.p, { tracked: true });
+    const before = readFileSync(join(m.dir, VIA));
     assert.equal(readManifest({ root: m.now, harness: H, coreDir: s.coreDir }), null, 'the readers skip the tracked record');
     const ev = movedWrite(s, m);
     assert.deepEqual(ev.resigned.find((r) => r.name === WS), { name: WS, status: 'unverified' }, 'the record\'s root B is not merged into the carry');
-    assert.deepEqual(ev.moveVia, { skipped: 'tracked' });
+    assert.ok(existsSync(join(m.dir, VIA)), 'the tracked record is still there after the move');
+    assert.deepEqual(readFileSync(join(m.dir, VIA)), before, 'the tracked record\'s bytes are unchanged');
+    assert.deepEqual(ev.moveVia, { skipped: 'tracked', written: false });
     const { body, mac } = pair(m.now, WS);
     assert.equal(mac, boundMac(s.coreDir, WS, body, b), 'the manifest is still signed for B');
     assert.equal(readManifest({ root: m.now, harness: H, coreDir: s.coreDir }), null, 'after the move, the manifest signed for B does not verify');
   } finally { s.cleanup(); }
+});
+
+test('a move-via record git tracks survives the retire step: retired by its own generation, and through accept-move', () => {
+  const s = sandbox();
+  try {
+    const { p } = seededBound(s, 'Drive', 'Projects', 'P');
+    const here = join(s.base, 'Moved');
+    renameSync(p, here);
+    rmSync(join(s.base, 'Drive'), { recursive: true, force: true });
+    registerProject(s.coreDir, here);
+    assert.equal(classifyStamp({ root: here, harness: H, coreDir: s.coreDir }).status, 'ask', 'precondition: the question is asked');
+    const dir = join(here, '_core', H);
+    viaThroughB(s, here, dir, p, { tracked: true });
+    const before = readFileSync(join(dir, VIA));
+    const { gen } = JSON.parse(before.toString('utf8'));
+    assert.equal(retireMoveVia({ dir, gen }), 'tracked', 'retire by its own generation leaves a tracked record');
+    assert.ok(existsSync(join(dir, VIA)), 'retire by its own generation: the tracked record is still there');
+    assert.deepEqual(readFileSync(join(dir, VIA)), before, 'retire by its own generation: the bytes are unchanged');
+    const out = settleState(s.coreDir, { root: here, harness: H, decision: 'accept-move' });
+    assert.equal(out.status, 'moved', JSON.stringify(out));
+    assert.ok(existsSync(join(dir, VIA)), 'accept-move: the tracked record is still there after the stamp');
+    assert.deepEqual(readFileSync(join(dir, VIA)), before, 'accept-move: the tracked record\'s bytes are unchanged');
+    assert.deepEqual(out.moveVia, { skipped: 'tracked', written: false });
+  } finally { s.cleanup(); }
+});
+
+test('a valid untracked move-via record naming another stamp path is retired by the next verified write and reported once; a tracked one is left', () => {
+  const s = sandbox();
+  try {
+    const { p } = seededBound(s, 'Projects', 'A');
+    const dir = join(p, '_core', H);
+    const b = viaThroughB(s, p, dir, join(s.base, 'Projects', 'Other'));
+    const first = stateDir({ root: p, harness: H, coreDir: s.coreDir, forWrite: true });
+    assert.equal(first.status, 'verified');
+    assert.deepEqual(first.moveVia, { skipped: 'other-path' }, 'the write that retires it reports it');
+    assert.equal(existsSync(join(dir, VIA)), false, 'the record is retired');
+    const { body, mac } = pair(p, WS);
+    assert.equal(mac, boundMac(s.coreDir, WS, body, b), 'nothing is re-signed from its roots');
+    const second = stateDir({ root: p, harness: H, coreDir: s.coreDir, forWrite: true });
+    assert.equal('moveVia' in second, false, 'the next write reports nothing');
+  } finally { s.cleanup(); }
+  const t = sandbox();
+  try {
+    const { p } = seededBound(t, 'Projects', 'A');
+    const dir = join(p, '_core', H);
+    viaThroughB(t, p, dir, join(t.base, 'Projects', 'Other'), { tracked: true });
+    const before = readFileSync(join(dir, VIA));
+    const out = stateDir({ root: p, harness: H, coreDir: t.coreDir, forWrite: true });
+    assert.deepEqual(out.moveVia, { skipped: 'tracked' });
+    assert.deepEqual(readFileSync(join(dir, VIA)), before, 'control: a tracked record naming another stamp path is left as found');
+  } finally { t.cleanup(); }
 });
 
 test('a move-via record git tracks at a verified project is not consumed: no file is re-signed from its roots, and it is left and reported', () => {

@@ -512,7 +512,8 @@ function setAside(harnessDir, label) {
  * STATE_MOVE_CARRY_FAILED and leaves the stamp naming the old path. A read of a moved project
  * returns the stamp's old path as `oldPath`. A write at a verified project first consumes a
  * move-via record left there (see consumeMoveVia); one it does not use is returned as
- * `moveVia: { skipped }`, as the moved events carry a record the carry did not merge.
+ * `moveVia: { skipped }`, as the moved events carry a record the carry did not merge. A move-via
+ * record git tracks is never written or deleted.
  *
  * Refused containment (a symlinked or escaping _core) throws on write and reads as null.
  * Optional readDirectoryGuard checks a selected state directory before child probes;
@@ -816,8 +817,9 @@ function readMoveVia(dir, secret, { throwReadErrors = false } = {}) {
  * file (not a link) that is well formed, whose MAC verifies for this install, whose `from` is
  * `stampPath` exactly, and that git does not track at `root`. Returns { rec } for such a record, {}
  * when there is none, and { skipped } naming why one that is there is not used: `not-a-file`,
- * `unverified`, `other-path` or `tracked`. `tracked` is trackedStateFiles(root, harness) when the
- * caller already holds it; otherwise it is asked for only once the record passes every other check.
+ * `unverified`, `other-path` (with the record's `gen`) or `tracked`. `tracked` is
+ * trackedStateFiles(root, harness) when the caller already holds it; otherwise it is asked for only
+ * once the record passes every other check.
  * A read error other than a missing file is thrown when `throwReadErrors` is set.
  */
 function eligibleMoveVia({ dir, secret, stampPath, root, harness, tracked, throwReadErrors = false }) {
@@ -830,7 +832,7 @@ function eligibleMoveVia({ dir, secret, stampPath, root, harness, tracked, throw
   if (!st.isFile()) return { skipped: 'not-a-file' };
   const rec = readMoveVia(dir, secret, { throwReadErrors });
   if (!rec) return { skipped: 'unverified' };
-  if (rec.from !== stampPath) return { skipped: 'other-path' };
+  if (rec.from !== stampPath) return { skipped: 'other-path', gen: rec.gen };
   if ((tracked ?? trackedStateFiles(root, harness)).has(MOVE_VIA)) return { skipped: 'tracked' };
   return { rec };
 }
@@ -848,9 +850,12 @@ function moveViaWritten(dir, gen) {
  * under the record's own lock, with a fresh random generation. A record eligibleMoveVia accepts for
  * `from` keeps its roots; any other is never merged and is replaced by a record holding only this
  * root. Returns { from, roots, gen }, with `moveVia: { skipped }` naming why a record that was there
- * was not merged. Throws STATE_MOVE_CARRY_FAILED naming `move-via` when the record cannot be read
- * (other than missing), locked, written or read back; `written` lists what the attempt left behind
- * (the record, a temp file), empty when nothing landed.
+ * was not merged. A record that is there and git tracks (whether or not it verifies) is never
+ * written: the result is { from, roots: [], gen: null, moveVia: { skipped: 'tracked', written: false } }
+ * and the move goes on without one. Throws
+ * STATE_MOVE_CARRY_FAILED naming `move-via` when the record cannot be read (other than missing),
+ * locked, written or read back; `written` lists what the attempt left behind (the record, a temp
+ * file), empty when nothing landed.
  */
 export function appendMoveVia({ dir, from, root, harness, coreDir = defaultCoreDir() }) {
   const { secret } = ensureInstallIdentity({ coreDir });
@@ -859,7 +864,11 @@ export function appendMoveVia({ dir, from, root, harness, coreDir = defaultCoreD
   const gen = randomBytes(8).toString('hex');
   try {
     return withFileLock(`${file}.lock`, () => {
-      const was = eligibleMoveVia({ dir, secret, stampPath: from, root: real, harness, throwReadErrors: true });
+      let present = true;
+      try { lstatSync(file); } catch (e) { if (e?.code !== 'ENOENT') throw e; present = false; }
+      const tracked = present ? trackedStateFiles(real, harness) : new Set();
+      if (tracked.has(MOVE_VIA)) return { from, roots: [], gen: null, moveVia: { skipped: 'tracked', written: false } };
+      const was = eligibleMoveVia({ dir, secret, stampPath: from, root: real, harness, tracked, throwReadErrors: true });
       const roots = was.rec ? [...new Set([...was.rec.roots, real])] : [real];
       const rec = { from, roots, gen };
       atomicWriteFileSync(file, JSON.stringify({ ...rec, mac: moveViaMac(secret, rec) }) + '\n');
@@ -874,9 +883,10 @@ export function appendMoveVia({ dir, from, root, harness, coreDir = defaultCoreD
 }
 
 /**
- * Delete the move-via record in `dir` under its lock, only while its generation is still `gen`: a
- * record another attempt appended since is left for that attempt. Never throws.
- * @returns {'removed'|'kept-newer'|'absent'|string} a failure reads `failed:<code>`
+ * Delete the move-via record in `dir` (`<root>/_core/<harness>`) under its lock, only while its
+ * generation is still `gen` and git does not track it: a record another attempt appended since is left
+ * for that attempt, and a tracked one is left as found. Never throws.
+ * @returns {'removed'|'kept-newer'|'tracked'|'absent'|string} a failure reads `failed:<code>`
  */
 export function retireMoveVia({ dir, gen }) {
   const file = join(dir, MOVE_VIA);
@@ -887,6 +897,7 @@ export function retireMoveVia({ dir, gen }) {
       try { live = JSON.parse(readFileSync(file, 'utf8'))?.gen; }
       catch (e) { if (e?.code === 'ENOENT') return 'absent'; throw e; }
       if (live !== gen) return 'kept-newer';
+      if (trackedStateFiles(dirname(dirname(dir)), basename(dir)).has(MOVE_VIA)) return 'tracked';
       rmSync(file);
       return 'removed';
     });
@@ -900,8 +911,9 @@ export function retireMoveVia({ dir, gen }) {
  * The carry step of a move to `real` from the stamp's `oldPath`: append `real` to the move-via record,
  * then re-sign every control file signed for the old path or a root the record lists. The caller
  * writes the stamp and then retires the record by the returned `gen`. `moveVia: { skipped }` names
- * why a record that was there was not merged.
- * @returns {{ resigned: ReturnType<typeof rebindMovedControlFiles>, gen: string, dir: string, moveVia?: { skipped: string } }}
+ * why a record that was there was not merged; a record git tracks is left unwritten, `gen` is null
+ * and `moveVia` is { skipped: 'tracked', written: false }.
+ * @returns {{ resigned: ReturnType<typeof rebindMovedControlFiles>, gen: string|null, dir: string, moveVia?: { skipped: string, written?: false } }}
  */
 export function carryMovedControlFiles({ real, harness, oldPath, coreDir = defaultCoreDir() }) {
   const root = canonical(real);
@@ -914,15 +926,20 @@ export function carryMovedControlFiles({ real, harness, oldPath, coreDir = defau
  * At a verified root, a move-via record left by a carry that did not finish is consumed by the next
  * write: when eligibleMoveVia accepts it for this root, each file still signed for a listed root is
  * re-signed here, then the record is retired by the generation read before the re-sign. A re-sign that
- * fails leaves the record, which the readers keep honoring, and the write goes on. A record that is
- * there but not eligible is left as found, re-signs nothing, and is returned as { skipped }; otherwise
- * the result is null.
+ * fails leaves the record, which the readers keep honoring, and the write goes on. A verified record
+ * git does not track whose `from` names another path (a finished move whose retire step failed) is
+ * retired without re-signing anything and returned as { skipped: 'other-path' }. Any other record
+ * that is there but not eligible, a tracked one included, is left as found, re-signs nothing, and is
+ * returned as { skipped }; otherwise the result is null.
  */
 function consumeMoveVia({ real, harness, dir, coreDir }) {
   try { lstatSync(join(dir, MOVE_VIA)); } catch { return null; }
+  const tracked = trackedStateFiles(real, harness);
+  if (tracked.has(MOVE_VIA)) return { skipped: 'tracked' };
   const identity = readInstallIdentity({ coreDir });
   if (!identity) return { skipped: 'unverified' };
-  const { rec, skipped } = eligibleMoveVia({ dir, secret: identity.secret, stampPath: real, root: real, harness });
+  const { rec, skipped, gen } = eligibleMoveVia({ dir, secret: identity.secret, stampPath: real, root: real, harness, tracked });
+  if (skipped === 'other-path') retireMoveVia({ dir, gen });
   if (!rec) return skipped ? { skipped } : null;
   try { rebindMovedControlFiles({ real, harness, viaRoots: rec.roots, coreDir }); }
   catch { return null; }
