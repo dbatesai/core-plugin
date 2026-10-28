@@ -45,6 +45,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
+import { gitSafeArgs } from '../store-ignores.mjs';
 
 export const SCHEMA_VERSION = '1.0.0';
 export const CAPABILITY_ID = 'target-surface-collab-files';
@@ -56,10 +57,11 @@ function expandTilde(p) {
   return p;
 }
 
-// Run a git command under cwd; return { stdout, ok, error }.
+// Run a git command under cwd; return { stdout, ok, error }. The repository's own config cannot name a
+// program for git to run; the environment is inherited, so the dry-run push uses the account's credentials.
 function gitRun(args, cwd) {
   try {
-    const stdout = execFileSync('git', args, {
+    const stdout = execFileSync('git', gitSafeArgs(args), {
       cwd,
       timeout: 5000,
       encoding: 'utf8',

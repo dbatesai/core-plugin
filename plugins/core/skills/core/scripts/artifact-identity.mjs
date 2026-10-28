@@ -34,11 +34,12 @@ import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { isCliEntry } from './cli-entry.mjs';
+import { gitSafeArgs, gitSafeEnv } from './store-ignores.mjs';
 
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 
 function git(repo, args) {
-  return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  return execFileSync('git', gitSafeArgs(['-C', repo, ...args]), { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: gitSafeEnv() });
 }
 
 /** The Git tree object id of <ref>:<subdir> — one-command verification for anyone with the repo. */
@@ -83,7 +84,7 @@ export function manifestFromGit(repo, ref, subdir) {
     const [, type, oid] = rec.slice(0, tab).split(/\s+/);
     if (type !== 'blob') continue;
     const relpath = rec.slice(tab + 1);
-    const content = execFileSync('git', ['-C', repo, 'cat-file', 'blob', oid], { maxBuffer: 64 * 1024 * 1024 });
+    const content = execFileSync('git', gitSafeArgs(['-C', repo, 'cat-file', 'blob', oid]), { maxBuffer: 64 * 1024 * 1024, env: gitSafeEnv() });
     entries.push({ relpath, hash: sha256(content) });
   }
   return manifestHash(entries);

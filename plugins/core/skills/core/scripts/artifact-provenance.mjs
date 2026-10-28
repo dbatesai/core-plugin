@@ -33,6 +33,7 @@ import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { producerIdentity as manifestIdentity } from './metrics-check.mjs';
+import { gitSafeArgs, gitSafeEnv } from './store-ignores.mjs';
 
 const _moduleDir = dirname(fileURLToPath(import.meta.url));
 const _moduleFile = 'artifact-provenance.mjs';
@@ -51,8 +52,8 @@ const _pluginRootFromModule = (dir) => join(dir, '..', '..', '..');
  * truthfulProducerIdentity converts any failure into fail-closed.
  */
 export function pluginTreeDirty(dir, pluginRoot) {
-  const out = execFileSync('git', ['-C', dir, '--no-optional-locks', 'status', '--porcelain', '--', pluginRoot],
-    { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' });
+  const out = execFileSync('git', gitSafeArgs(['-C', dir, '--no-optional-locks', 'status', '--porcelain', '--', pluginRoot]),
+    { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', env: gitSafeEnv() });
   return out.trim().length > 0;
 }
 
@@ -66,12 +67,12 @@ export function truthfulProducerIdentity(scriptName) {
   let realDir;
   try { realDir = realpathSync(_moduleDir); } catch { realDir = _moduleDir; }
   try {
-    const head = execFileSync('git', ['-C', realDir, 'rev-parse', 'HEAD'],
-      { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).trim();
+    const head = execFileSync('git', gitSafeArgs(['-C', realDir, 'rev-parse', 'HEAD']),
+      { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', env: gitSafeEnv() }).trim();
     // Provenance guard: the HEAD SHA describes this tree only if this module
     // is tracked in that repo.
-    execFileSync('git', ['-C', realDir, 'ls-files', '--error-unmatch', join(realDir, _moduleFile)],
-      { stdio: 'ignore' });
+    execFileSync('git', gitSafeArgs(['-C', realDir, 'ls-files', '--error-unmatch', join(realDir, _moduleFile)]),
+      { stdio: 'ignore', env: gitSafeEnv() });
     // Dirty-tree guard: HEAD names the committed bytes; if the
     // plugin tree has any relevant modification the executing bytes differ, so
     // fail closed rather than stamp a commit the bytes don't match.
