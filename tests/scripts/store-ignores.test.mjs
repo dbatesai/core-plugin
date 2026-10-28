@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, readdirSync, statSync, existsSync } from 'node:fs';
+import fs from 'node:fs';
 import cp, { execFileSync, spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -484,4 +485,52 @@ test("CORE's own ignore file, replaced by rename while the check looks it up, is
     if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
     assert.deepEqual(problems, []);
   } finally { race?.restore(); rmSync(root, { recursive: true, force: true }); }
+});
+
+// The cache folder's ignore file is published by rename on the first write, and the name is looked up
+// once more after that rename. A lookup that lands on the copy another writer just replaced (nlink 0)
+// looks again, so a first write racing another first writer is not refused as a second name.
+test('the cache folder ignore file replaced by rename right after it is first published is judged by what its name holds now', (t) => {
+  const root = lostNameRoot();
+  let race = null;
+  try {
+    const ignore = join(root, '_memories', '_lib', '.gitignore');
+    race = stageLostName(ignore);
+    let error = null;
+    try { ensureLibDir(root); } catch (e) { error = e; }
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.equal(error, null, `refused while another writer's rename was in flight: ${error?.message}`);
+    assert.equal(readFileSync(ignore, 'utf8').trim().split('\n').at(-1), '*', 'the ignore file is in place');
+  } finally { race?.restore(); rmSync(root, { recursive: true, force: true }); }
+});
+
+// A name whose every lookup answers with a copy that has lost its name is looked up a bounded number of
+// times, and what the last lookup returned is judged: still nlink 0, so the file is refused, never taken
+// as an ordinary file and never taken as absent.
+test('a file whose name never settles is refused after a bounded number of lookups', () => {
+  const root = lostNameRoot();
+  const file = join(root, '_memories', 'day.jsonl');
+  writeFileSync(file, '{}\n');
+  const copy = join(root, '_memories', 'day.copy');
+  writeFileSync(copy, '{}\n');
+  const fd = fs.openSync(copy, 'r');
+  let lost;
+  try { fs.unlinkSync(copy); lost = fs.fstatSync(fd); } finally { fs.closeSync(fd); }
+  const realLstat = fs.lstatSync;
+  let lookups = 0;
+  fs.lstatSync = function lstatNeverSettles(path, ...rest) {
+    if (String(path) === file) { lookups++; return lost; }
+    return realLstat.call(this, path, ...rest);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.equal(lost.nlink, 0, 'fixture control: an open copy whose name is gone has nlink 0');
+    assert.throws(() => assertOrdinaryLeaf(file), (e) => e.code === 'FILE_UNSAFE', 'refused, not taken as fine or as absent');
+    assert.equal(lookups, 11, 'one lookup and ten more, then the answer is judged');
+  } finally {
+    fs.lstatSync = realLstat;
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
