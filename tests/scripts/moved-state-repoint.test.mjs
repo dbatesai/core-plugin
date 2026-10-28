@@ -1346,3 +1346,57 @@ test('accept-move whose registry lock cannot be released reports the row moved w
     assert.equal(classifyStamp({ root: a.here, harness: H, coreDir: s.coreDir }).status, 'verified');
   } finally { s.cleanup(); }
 });
+
+// ---------- the full step order of the first write after a move ----------
+
+test('the first write after a move runs its steps in order: registry row, move-via, re-sign, carry, stamp', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const steps = new Map([
+      [join(s.coreDir, 'projects.json'), 'registry'],
+      [join(m.dir, VIA), 'move-via'],
+      [join(m.dir, `${WS}.mac`), 're-sign'],
+      [join(m.dir, `${BOOT}.mac`), 're-sign'],
+      [projectCachePath(m.now), 'carry'],
+      [join(m.dir, 'metrics', 'storage-path.txt'), 'carry'],
+      [m.stamp, 'stamp'],
+    ]);
+    const seen = [];
+    const out = withRename((rename, from, to, ...rest) => {
+      const landed = rename(from, to, ...rest);
+      if (steps.has(String(to))) seen.push(String(to));
+      return landed;
+    }, () => touchProject(s.coreDir, { root: m.now, harness: H }));
+    const ev = out.events.find((e) => e.kind === 'state-moved');
+    assert.ok(ev, 'the move completes in this pass');
+    assert.equal(ev.registry.status, 'repointed', 'fixture: the registry row was moved');
+    assert.equal(ev.repointed.cache.status, 'repointed', 'fixture: the file baseline was carried');
+    assert.ok(ev.repointed.pins.some((x) => x.status === 'repointed'), 'fixture: the metrics pin was carried');
+    for (const path of steps.keys()) assert.ok(seen.includes(path), `the write to ${path} was seen`);
+    const order = seen.map((path) => steps.get(path)).filter((step, i, all) => step !== all[i - 1]);
+    assert.deepEqual(order, ['registry', 'move-via', 're-sign', 'carry', 'stamp'], `every write of one step lands before the next step's first write: ${JSON.stringify(seen)}`);
+  } finally { s.cleanup(); }
+});
+
+// ---------- known gap: the bootstrap record's writer reports no move ----------
+
+test('known gap: a bootstrap record written at a moved folder finishes the move and reports no move event to an event hook', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'moved', 'precondition: the move is pending');
+    const events = [];
+    const record = { session_started_at: null, bootstrap_completed_at: new Date(0).toISOString() };
+    const path = writeBootstrap({ root: m.now, harness: H, coreDir: s.coreDir, record, onEvent: (e) => events.push(e) });
+    assert.equal(path, join(m.dir, BOOT));
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified', 'the stamp now names the new folder: the move finished in this write');
+    assert.deepEqual(readProjects(s.coreDir).map((e) => e.path), [m.now], 'the registry row moved');
+    for (const name of [WS, BOOT]) {
+      const { body, mac } = pair(m.now, name);
+      assert.equal(mac, boundMac(s.coreDir, name, body, m.now), `${name} is signed for the new root`);
+    }
+    // writeBootstrap takes no event hook, so the hook passed here is never called.
+    assert.deepEqual(events, [], 'no state-moved or state-move-incomplete event reaches the caller');
+  } finally { s.cleanup(); }
+});
