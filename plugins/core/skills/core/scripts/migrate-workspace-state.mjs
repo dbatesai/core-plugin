@@ -63,7 +63,7 @@ import { acquireFileLock, withAcquiredFileLock } from './file-lock.mjs';
 import { mutateIndex, mutateProjects } from './index-registry.mjs';
 import { assertSafeWorkspaceId, isSafeWorkspaceId, containedPath } from './trusted-home.mjs';
 import { STATE_DIRNAME, LEGACY_STATE_DIRNAME } from './state-dirname.mjs';
-import { ensureRealFolders, assertOrdinaryLeaf } from './store-ignores.mjs';
+import { ensureRealFolders, assertOrdinaryLeaf, gitSafeArgs, gitSafeEnv } from './store-ignores.mjs';
 
 // Bookkeeping, not data: a folder holding only these has nothing worth migrating.
 const BOOKKEEPING = [/^\.DS_Store$/, /^last-active$/, /^last-bootstrap\.json$/, /\.lock(\.g\d+)?(\.done)?$/, /^visibility-canary\.json$/];
@@ -506,9 +506,9 @@ function withManifest(coreDir, table, applyHarness, mutate, real, unverified) {
  */
 function gitTracks(root, rel) {
   const named = Object.keys(process.env).some((k) => ['GIT_DIR', 'GIT_WORK_TREE'].includes(k.toUpperCase()));
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_')));
+  const env = gitSafeEnv(Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_'))));
   try {
-    execFileSync('git', ['-C', root, 'ls-files', '--error-unmatch', rel], { stdio: ['ignore', 'ignore', 'pipe'], timeout: 3000, env });
+    execFileSync('git', gitSafeArgs(['-C', root, 'ls-files', '--error-unmatch', rel]), { stdio: ['ignore', 'ignore', 'pipe'], timeout: 3000, env });
     return true;
   } catch (e) {
     if (e?.status === 1) return false;

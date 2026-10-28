@@ -50,6 +50,7 @@ import { loadSnapshot } from './generate-summary-index.mjs';
 import { lexicalRankedIds, productRankedIds, retrieveContext, buildFinalContextPack } from './retrieve-context.mjs';
 import { bm25Rank } from './bm25.mjs';
 import { isCliEntry } from './cli-entry.mjs';
+import { gitSafeArgs, gitSafeEnv } from './store-ignores.mjs';
 import { spawnSync } from 'node:child_process';
 import { basename } from 'node:path';
 import { thinSignal, shouldEscalate, escalationThresholds, buildReasoningShards, renderEscalationPack, escalationByteCap } from './reasoning-shortlist.mjs';
@@ -167,7 +168,7 @@ export async function runHarness(store, goldPath, { snapshot: injectedSnapshot =
   let sourceCommit = null;
   try {
     const { execFileSync } = await import('node:child_process');
-    sourceCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dirname(fileURLToPath(import.meta.url)), encoding: 'utf8' }).trim();
+    sourceCommit = execFileSync('git', gitSafeArgs(['rev-parse', 'HEAD']), { cwd: dirname(fileURLToPath(import.meta.url)), encoding: 'utf8', env: gitSafeEnv() }).trim();
   } catch { /* not a git checkout (packaged install) — stays null, never guessed */ }
   // A receipt without hashes is not reproducible.
   // Product-function hashes cover the three modules the pipeline runs; the

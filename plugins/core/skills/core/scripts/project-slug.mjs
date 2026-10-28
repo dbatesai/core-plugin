@@ -25,6 +25,7 @@
 
 import { existsSync, realpathSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { gitSafeArgs, gitSafeEnv } from './store-ignores.mjs';
 
 // Claude Code's projects folder: $CLAUDE_CONFIG_DIR/projects when that variable is set, else <home>/.claude/projects.
 // Forward-slash joined so the path is identical on Windows and POSIX (Node's fs accepts it on Windows).
@@ -57,8 +58,8 @@ export function resolveMemoryProjectRoot(cwd) {
   const dir = String(cwd);
   if (!existsSync(dir)) return dir;
   try {
-    const top = execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000,
+    const top = execFileSync('git', gitSafeArgs(['-C', dir, 'rev-parse', '--show-toplevel']), {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, env: gitSafeEnv(),
     }).trim();
     // realpathSync.native expands Windows 8.3 short names (a temp dir comes back as
     // `RUNNER~1` while git prints the long name); the JS realpath does not.

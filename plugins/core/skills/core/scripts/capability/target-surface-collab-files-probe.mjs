@@ -6,36 +6,38 @@
  * parseable working-tree state. Called by capability-probe.mjs when the
  * descriptor declares delegate: 'capability/target-surface-collab-files-probe.mjs'.
  *
- * Five proofs, all required:
+ * Five proofs, all required, checked in order:
  *   1. Files repo path exists at the configured location
- *   2. Git repo root matches configured path (not a sub-directory of something else)
+ *   2. Git repo root matches configured path (not a sub-directory of something else).
+ *      If it does not, the probe stops here: no status, remote or push command runs, the
+ *      status and push proofs are recorded as not attempted, and the row is DEGRADED.
  *   3. Working tree state is parseable (git status --porcelain exits 0)
- *   4. Remote URL matches the DECLARED expected upstream — an undeclared destination is
- *      not verified, and this surface writes, so it degrades rather than corroborates
- *   5. Write capability: git push --dry-run succeeds, OR explicitly marked unproven
+ *   4. Remote URL matches the DECLARED expected upstream. An undeclared destination is
+ *      not verified, and this surface writes, so it degrades rather than corroborates.
+ *   5. Write capability: git push --dry-run succeeds, OR explicitly marked unproven.
+ *      The push runs only when proof 4 matched; with no declared remote, no origin, or
+ *      an origin other than the declared one, the push is recorded as not attempted
+ *      and the write stays unproven.
  *
  * Config source, in priority order:
  *   1. opts.filesRepo / opts.expectedRemote        (test override)
  *   2. CORE_COLLAB_FILES_REPO / CORE_COLLAB_FILES_EXPECTED_REMOTE   (per-installation env vars)
  *   3. descriptor's surfaces.collab_files_repo / surfaces.collab_files_expected_remote
- *      (Option A per completion plan §1.2 — descriptor is the per-harness contract surface)
  *
- * The descriptor ships with (3) unset (null) — this capability only applies to an
- * install that actually uses a git-backed collab-files transport (see collab-plugin's
- * `github:<repo>` transport), which is not every install. Earlier versions baked a
- * specific personal repo path and remote into the shared descriptor as the (3) default,
- * so every install — not just that one — silently probed connectivity to somebody
- * else's private repo. Per-installation config now goes through (2); (3) stays as an
- * opt-in descriptor override for an install that wants to bake in its own default,
- * never as a value that ships pointing at anyone's personal repo.
+ * The descriptor ships with (3) unset (null): this capability applies only to an
+ * install that uses a git-backed collab-files transport (see collab-plugin's
+ * `github:<repo>` transport), which is not every install. Per-installation config goes
+ * through (2); (3) is an opt-in descriptor override for an install that sets its own
+ * default.
  *
  * Identity_status:
  *   PASS     — all five proofs pass
- *   DEGRADED — one or more proofs produce conflicting evidence (repo mismatch,
- *              wrong or undeclared remote, push-dry-run failed)
+ *   DEGRADED — one or more proofs produce conflicting evidence (repo root mismatch,
+ *              wrong or undeclared remote, push not attempted, push-dry-run failed)
  *   NOT-YET  — configured but the surface has not been created here yet; not ready
  *              rather than broken, and still not a PASS, so mutation gates stay closed
- *   UNKNOWN  — probe couldn't run (nothing configured, git not found, etc.)
+ *   UNKNOWN  — probe couldn't run (nothing configured, git not found, the repository
+ *              root could not be read; no git command runs after that failed read)
  *
  * Ships with the plugin by design.
  * Node.js (.mjs) only, zero dependencies.
@@ -45,6 +47,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
+import { gitFilterOffArgs, gitSafeArgs } from '../store-ignores.mjs';
 
 export const SCHEMA_VERSION = '1.0.0';
 export const CAPABILITY_ID = 'target-surface-collab-files';
@@ -56,10 +59,17 @@ function expandTilde(p) {
   return p;
 }
 
-// Run a git command under cwd; return { stdout, ok, error }.
+// Run a git command under cwd; return { stdout, ok, error }. gitSafeArgs turns off the repository's
+// file-system monitor command, hooks folder and untracked cache, and the status call also blanks its
+// filter drivers. core.hooksPath stops hooks in a folder only, not hooks defined in config
+// (hook.<name>.command); the push, the one call here that fires a hook event, passes --no-verify, and
+// status runs with --no-optional-locks, so it never writes the index that would fire post-index-change.
+// Any other setting in the repository's config still applies. Unlike the plugin's other
+// git calls, these do not set GIT_CONFIG_NOSYSTEM: the environment is inherited as it is, so system
+// config is read and the dry-run push uses the account's credentials and transport settings.
 function gitRun(args, cwd) {
   try {
-    const stdout = execFileSync('git', args, {
+    const stdout = execFileSync('git', gitSafeArgs(args), {
       cwd,
       timeout: 5000,
       encoding: 'utf8',
@@ -165,7 +175,7 @@ export async function probe(opts = {}) {
   if (!rootResult.ok) {
     evidence.push({
       source: 'git-repo-root',
-      value: { error: rootResult.error },
+      value: { error: rootResult.error, note: 'status, remote and push not attempted: the repository root could not be read' },
       agrees_with_others: false,
       weight: 'conflicting',
     });
@@ -180,9 +190,37 @@ export async function probe(opts = {}) {
     agrees_with_others: rootMatches,
     weight: rootMatches ? 'primary' : 'conflicting',
   });
+  // A configured path inside some other repository would have status read, and the push act on,
+  // that repository. Stop before any further git command runs.
+  if (!rootMatches) {
+    const note = 'not attempted: the repository root does not match the configured path';
+    evidence.push({
+      source: 'git-status',
+      value: { attempted: false, note },
+      agrees_with_others: false,
+      weight: 'conflicting',
+    });
+    evidence.push({
+      source: 'git-push-dry-run',
+      value: { ok: false, attempted: false, unproven_code: 'target_surface_write_unproven', note },
+      agrees_with_others: false,
+      weight: 'conflicting',
+    });
+    return buildRow({ identity_status: 'DEGRADED', observed_at, evidence, configuredRepo });
+  }
 
   // --- Proof 3: working tree state parseable ---
-  const statusResult = gitRun(['--no-optional-locks', 'status', '--porcelain'], repoPath)   // observe only: never refresh the index or take its lock;
+  // --no-optional-locks keeps git from taking the index lock and writing a refreshed index back to disk.
+  // Git still refreshes the index in memory, hashing each file whose stat data changed, and that hash
+  // runs any filter driver the attributes name: no optional locks does not mean no programs run. The
+  // gitFilterOffArgs settings blank those drivers, and --ignore-submodules=dirty keeps git from starting
+  // a status inside each submodule, whose own config those settings do not cover.
+  let statusResult;
+  try {
+    statusResult = gitRun([...gitFilterOffArgs(repoPath), '--no-optional-locks', 'status', '--porcelain', '--ignore-submodules=dirty'], repoPath);
+  } catch (e) {
+    statusResult = { stdout: null, ok: false, error: e.message };
+  }
   if (!statusResult.ok) {
     evidence.push({
       source: 'git-status',
@@ -201,8 +239,12 @@ export async function probe(opts = {}) {
   }
 
   // --- Proof 4: remote URL matches expected ---
+  // The remote is the destination a write lands on, so the push in proof 5 runs only when origin
+  // is the declared destination. pushSkipped holds why it does not run otherwise.
+  let pushSkipped = null;
   const remoteResult = gitRun(['remote', 'get-url', 'origin'], repoPath);
   if (!remoteResult.ok) {
+    pushSkipped = 'not attempted: origin could not be read, so there is no destination to check';
     evidence.push({
       source: 'git-remote',
       value: { error: remoteResult.error },
@@ -213,6 +255,7 @@ export async function probe(opts = {}) {
     const actualRemote = remoteResult.stdout;
     if (expectedRemote) {
       const remoteMatches = remoteMatchesExpected(actualRemote, expectedRemote);
+      if (!remoteMatches) pushSkipped = 'not attempted: origin does not match the declared destination';
       evidence.push({
         source: 'git-remote',
         value: { actual: actualRemote, expected: expectedRemote, matches: remoteMatches },
@@ -220,10 +263,9 @@ export async function probe(opts = {}) {
         weight: remoteMatches ? 'corroborating' : 'conflicting',
       });
     } else {
-      // This is a mutation surface, and the remote IS the destination a write lands on.
-      // Accepting an undeclared remote as corroborating let every other proof pass and
-      // opened the gate onto whatever origin the repo happened to carry. An unverified
-      // destination is not a destination: conflicting, so the surface degrades.
+      // An undeclared destination is unverified, and on a mutation surface unverified is
+      // conflicting, so the surface degrades.
+      pushSkipped = 'not attempted: no destination is declared';
       evidence.push({
         source: 'git-remote',
         value: { actual: actualRemote, expected: null, unverified_code: 'target_surface_destination_undeclared', note: 'expected_remote not configured — set CORE_COLLAB_FILES_EXPECTED_REMOTE so writes have a declared destination' },
@@ -234,9 +276,21 @@ export async function probe(opts = {}) {
   }
 
   // --- Proof 5: write/push capability ---
-  // Try git push --dry-run. If it fails (no-op remote, auth error, etc.), mark unproven
-  // with a stable enum code rather than failing hard. The probe documents the limit honestly.
-  const pushResult = gitRun(['push', '--dry-run', 'origin', 'HEAD'], repoPath);
+  // Runs git push --dry-run when proof 4 matched. A failed or skipped push is recorded as
+  // unproven with a stable code, weighted conflicting: this is a mutation-kind surface, the
+  // runner gates mutation on identity PASS, and an unproven write must not yield that PASS.
+  // --no-verify skips the pre-push hook, both from the hooks folder and from hook.<name> settings in
+  // config, which core.hooksPath does not reach; the probe checks push access only, so no hook needs to run.
+  if (pushSkipped) {
+    evidence.push({
+      source: 'git-push-dry-run',
+      value: { ok: false, attempted: false, unproven_code: 'target_surface_write_unproven', note: pushSkipped },
+      agrees_with_others: false,
+      weight: 'conflicting',
+    });
+    return buildRow({ identity_status: 'DEGRADED', observed_at, evidence, configuredRepo });
+  }
+  const pushResult = gitRun(['push', '--dry-run', '--no-verify', 'origin', 'HEAD'], repoPath);
   if (pushResult.ok) {
     evidence.push({
       source: 'git-push-dry-run',
@@ -245,14 +299,6 @@ export async function probe(opts = {}) {
       weight: 'corroborating',
     });
   } else {
-    // Doctrine 4 (fail-closed mutation): this is a `mutation`-kind surface, and the
-    // runner's ONLY mutation lever is identity_status (runPreAction gates mutation on
-    // identity PASS). "Unproven ≠ conflicting" is the right epistemics for an *observation*,
-    // but on a mutation surface an unproven write must not yield a PASS that authorizes a
-    // write — a read-only collab repo would clear a mutating-action gate. So a failed
-    // write-proof is conflicting → DEGRADED → the pre-action gate blocks. The value still
-    // documents this as unproven (not proven-broken); the startup path (fail-open) still
-    // reports the row, just degraded.
     evidence.push({
       source: 'git-push-dry-run',
       value: {

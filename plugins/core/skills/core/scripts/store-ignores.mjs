@@ -54,7 +54,40 @@ export function folderChain(root, rel) {
 }
 
 const refuse = (code, why) => { throw Object.assign(new Error(`cache folder refused: ${why}`), { code }); };
-const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_'))), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' });
+const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
+/**
+ * Arguments for a git spawn, led by three settings that override the repository's own config: no
+ * file-system monitor command (core.fsmonitor), no hooks folder (core.hooksPath), and no untracked
+ * cache (core.untrackedCache). core.hooksPath stops hooks kept as files only; hooks defined in config
+ * (hook.<name>.event and hook.<name>.command) still run, so a call that fires a hook event turns them
+ * off itself: the collab files probe's dry-run push passes --no-verify. The other calls fire no hook
+ * event; each status call runs with --no-optional-locks, so it never writes the index. Every git spawn
+ * in the plugin builds its arguments here; a call that compares worktree files with the index also
+ * takes gitFilterOffArgs. Any other setting in the repository's config still applies.
+ */
+export const gitSafeArgs = (args) => ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NULL_DEVICE}`, '-c', 'core.untrackedCache=false', ...args];
+/**
+ * `-c` settings that blank every filter driver the config for `dir` names (clean, smudge and process
+ * commands empty, required false), for a git call that compares worktree files with the index: that
+ * compare runs a driver's clean or process command on any file whose stat data changed. The names are
+ * read with `git config` under `env`, which must be the environment the call itself gets so both read
+ * the same config files; reading config runs nothing. Throws when the names cannot be read, or when a
+ * name holds `=` and so cannot be written as a `-c` key.
+ */
+export function gitFilterOffArgs(dir, env = process.env) {
+  const r = spawnSync('git', gitSafeArgs(['-C', dir, 'config', '-z', '--name-only', '--get-regexp', '^filter\\.']), { encoding: 'utf8', timeout: 5000, env });
+  if (r.status === 1) return [];   // no filter.* keys
+  if (r.status !== 0) throw new Error(`git config could not list filter drivers: ${r.status ?? r.error?.code ?? 'failed'}`);
+  const names = new Set(r.stdout.split('\0').map((key) => key.slice('filter.'.length, key.lastIndexOf('.'))).filter(Boolean));
+  return [...names].flatMap((name) => {
+    if (name.includes('=')) throw new Error(`filter driver name cannot be passed to git -c: ${JSON.stringify(name)}`);
+    return ['clean=', 'smudge=', 'process=', 'required=false'].flatMap((setting) => ['-c', `filter.${name}.${setting}`]);
+  });
+}
+/** `env` with the system git config switched off; every other variable is passed as given. */
+export const gitSafeEnv = (env = process.env) => ({ ...env, GIT_CONFIG_NOSYSTEM: '1' });
+/** The process environment without inherited GIT_* settings, and with system and global git config switched off. */
+export const gitEnv = () => ({ ...gitSafeEnv(Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_')))), GIT_CONFIG_GLOBAL: NULL_DEVICE });
 
 /**
  * The cache folder `_memories/_lib`, ready for a first write, judged from inside the project folder only.
@@ -142,7 +175,7 @@ export function ensureLibDir(projectRoot) {
   if (repo === 'unknown') refuse('cache-tracking-unknown', 'the project\'s .git could not be examined');
   // A .git that is a link or a pointer file keeps its repository outside the project: not consulted (stated limit).
   if (repo === 'yes') {
-    const r = spawnSync('git', ['-C', projectRoot, 'ls-files', '-z', '--', '_memories/_lib/'], { encoding: 'utf8', timeout: 3000, env: { ...gitEnv(), GIT_CEILING_DIRECTORIES: dirname(projectRoot) } });
+    const r = spawnSync('git', gitSafeArgs(['-C', projectRoot, 'ls-files', '-z', '--', '_memories/_lib/']), { encoding: 'utf8', timeout: 3000, env: { ...gitEnv(), GIT_CEILING_DIRECTORIES: dirname(projectRoot) } });
     if (r.status !== 0) refuse('cache-tracking-unknown', 'git could not say whether it is tracked');
     if (r.stdout.split('\0').some((n) => n && n !== '_memories/_lib/.gitignore')) refuse('cache-tracked', 'git tracks files in it');
   }
@@ -195,7 +228,7 @@ function visibleToGit(root, rel, dir, rules) {
   // has CORE's own wildcard rule and re-includes nothing; anything else is said, not assumed.
   const reincludes = lines.some((l) => l.startsWith('!') && !rules.includes(l));
   const unproven = positives.filter((rule) => rule.includes('*') && (reincludes || !lines.includes(rule)));
-  const r = spawnSync('git', ['-C', root, 'check-ignore', '--no-index', '-z', '--stdin'], {
+  const r = spawnSync('git', gitSafeArgs(['-C', root, 'check-ignore', '--no-index', '-z', '--stdin']), {
     input: samples.map(([, p]) => p).join('\0') + '\0', encoding: 'utf8', timeout: 3000,
     env: { ...gitEnv(), GIT_CEILING_DIRECTORIES: dirname(root) },
   });
@@ -242,7 +275,7 @@ export function trackedGenerated(projectRoot, families = [...STORE_IGNORES, ...P
   const repo = ownRepository(projectRoot);
   if (repo === 'no') return [];
   if (repo !== 'yes') return [`tracked files were not checked: the project's .git ${repo === 'elsewhere' ? 'is a link or pointer file' : 'could not be examined'}`];
-  const r = spawnSync('git', ['-C', projectRoot, 'ls-files', '-z', '--', ...families.map(([rel]) => `${rel}/`)], { encoding: 'utf8', timeout: 3000, env: { ...gitEnv(), GIT_CEILING_DIRECTORIES: dirname(projectRoot) } });
+  const r = spawnSync('git', gitSafeArgs(['-C', projectRoot, 'ls-files', '-z', '--', ...families.map(([rel]) => `${rel}/`)]), { encoding: 'utf8', timeout: 3000, env: { ...gitEnv(), GIT_CEILING_DIRECTORIES: dirname(projectRoot) } });
   if (r.status !== 0) return [`tracked files were not checked: git ${r.status ?? r.error?.code ?? 'failed'}`];
   const out = [];
   for (const path of r.stdout.split('\0').filter(Boolean)) {

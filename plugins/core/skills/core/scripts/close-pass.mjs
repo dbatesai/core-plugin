@@ -50,7 +50,7 @@ import { logHookEvent } from '../hooks/hook-log.mjs';
 import { readTranscript, resolveTranscript } from './read-transcript.mjs';
 import { isCliEntry } from './cli-entry.mjs';
 import { computeSourceSignature, assertStoreBoundary } from './generate-summary-index.mjs';
-import { ensureStoreIgnores } from './store-ignores.mjs';
+import { ensureStoreIgnores, gitSafeArgs, gitSafeEnv } from './store-ignores.mjs';
 
 // A lock older than this with no live owner is stale and supersedable. Generous
 // enough for a manual close that renders and summarizes before finishing.
@@ -752,7 +752,7 @@ function main(argv) {
       const usable = available && !meta.session_mismatch;
       const { startedAt, endedAt } = extractTimestampRange(usable ? transcriptPath : null);
       let gitHead = null;
-      const g = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: resolve(store), encoding: 'utf8' });
+      const g = spawnSync('git', gitSafeArgs(['rev-parse', 'HEAD']), { cwd: resolve(store), encoding: 'utf8', env: gitSafeEnv() });
       if (g.status === 0 && typeof g.stdout === 'string') gitHead = g.stdout.trim();
 
       const receipt = runDeterministicClose(store, {
