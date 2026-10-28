@@ -752,10 +752,13 @@ function fullMigration({ root, harness, coreDir, table, now, seen, onEvent }) {
             // Recorded as history: the signed pin and this durable marker let the purge and the notice
             // name the folder. Neither routes writes; captured rows go to the project. A marker that
             // cannot be persisted stops completion (no receipt, old state not released, `.migrating`
-            // stays) so a later run resumes once the obstruction is cleared.
+            // stays) so a later run resumes once the obstruction is cleared. A moved project's carry
+            // that fails in the marker's own state write is the move's failure, not the marker's: it
+            // leaves unchanged, as it does from the other state writes here.
             try {
               markMetricsEverExternal({ projectDir: real, harness, home: homeDir, coreDir, folder: pinned });
             } catch (e) {
+              if (e?.code === 'STATE_MOVE_CARRY_FAILED') throw e;
               throw new LegacyStateError('METRICS_MARKER_UNPERSISTED', pinned, `carried metrics pin's redirect marker could not be written (${e && e.message})`);
             }
           } else if (metricsStorageAllowed(pinned, { projectDir: real, home: homeDir })) {

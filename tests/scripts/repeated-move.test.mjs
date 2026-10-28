@@ -6,10 +6,10 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { registerProject, touchProject } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
-import { applyMigration } from '../../plugins/core/skills/core/scripts/migrate-workspace-state.mjs';
-import { readSignedFileAt, writePinSigned, readPinSigned, classifyStamp, stateDir, duringMigration } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { applyMigration, buildManifest } from '../../plugins/core/skills/core/scripts/migrate-workspace-state.mjs';
+import { readSignedFileAt, writePinSigned, readPinSigned, classifyStamp, stateDir, duringMigration, updateManifest } from '../../plugins/core/skills/core/scripts/project-state.mjs';
 import { stampFile, readProjectCache, projectCachePath } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
 import { acquireFileLock, releaseFileLock, withFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
 
@@ -288,5 +288,142 @@ test('a STATE_MOVE_CARRY_FAILED in the migration\'s record step appears as move_
     assert.deepEqual(applied.move_waiting, { code: 'STATE_MOVE_CARRY_FAILED', file: 'workspace.json' });
     assert.equal(applied.status, 'nothing-to-migrate', 'not a blocked status, so the CLI exits 0');
     assert.deepEqual(readFileSync(m.stampPath), m.oldStamp, 'the stamp still names the old folder');
+  } finally { s.cleanup(); }
+});
+
+/**
+ * A project stamped at Projects/Old with nothing to migrate, renamed to Projects/New, and then given a
+ * legacy workspace registered at the new path, with a metrics pin naming a folder inside it. Its first
+ * migration runs at a moved project, so the metrics marker's state write makes a moved pass of its own.
+ */
+function legacyRegisteredAfterMove(s) {
+  const old = s.mk('Projects', 'Old');
+  registerProject(s.coreDir, old);
+  touchProject(s.coreDir, { root: old, harness: H, when: WHEN });
+  // A manifest signed for the old folder gives the moved pass's re-sign a file to read.
+  updateManifest({ root: old, harness: H, coreDir: s.coreDir, fields: { agent_name: 'Plover' } });
+
+  const now = join(s.base, 'Projects', 'New');
+  renameSync(old, now);
+  registerProject(s.coreDir, now);
+  const ws = join(s.coreDir, 'workspaces', 'legacy-new');
+  mkdirSync(join(ws, 'metrics'), { recursive: true });
+  writeFileSync(join(ws, 'workspace.json'), JSON.stringify({ workspace_id: 'legacy-new', agent_name: 'Plover' }));
+  writeFileSync(join(ws, 'capability-history.jsonl'), '{"row":1}\n');
+  writeFileSync(join(ws, 'metrics', 'storage-path.txt'), join(now, '_metrics'));
+  mkdirSync(join(now, '_metrics'));
+  writeFileSync(join(s.coreDir, 'index.json'), JSON.stringify([{ workspace_id: 'legacy-new', name: 'legacy-new', path: now }], null, 2));
+  const table = { version: 1, entries: { 'legacy-new': { harness: H, evidence: 'fixture' } } };
+  writeFileSync(join(s.coreDir, 'migrate-harness-table.json'), JSON.stringify(table));
+
+  const state = join(now, '_core', H);
+  const stampPath = join(state, 'stamp');
+  const verdict = classifyStamp({ root: now, harness: H, coreDir: s.coreDir });
+  assert.deepEqual({ status: verdict.status, oldPath: verdict.oldPath }, { status: 'moved', oldPath: old }, 'fixture: the stamp reads as moved from the old folder');
+  assert.equal(existsSync(join(state, RECEIPT)), false, 'fixture: no receipt at the new folder');
+  assert.equal(existsSync(join(state, '.migrating')), false, 'fixture: no migration marker');
+  const row = buildManifest({ coreDir: s.coreDir, table, applyHarness: H }).entries.find((e) => e.workspace_id === 'legacy-new');
+  assert.deepEqual({ class: row?.class, path: row?.path }, { class: 'migrate', path: now }, 'fixture: the legacy row is migrated at the new folder');
+  return { old, now, state, stampPath, oldStamp: readFileSync(stampPath), table, manifest: join(state, 'workspace.json'), marker: join(state, '.migrating') };
+}
+
+/** applyMigration's outcome as a value: what it returned, or the code and file of what it threw. */
+function migrationOutcome(s, m) {
+  try {
+    const r = applyMigration({ root: m.now, harness: H, coreDir: s.coreDir, table: m.table });
+    return { returned: { status: r.status, code: r.code } };
+  } catch (e) { return { threw: { code: e.code, file: e.file } }; }
+}
+
+/** The migrate CLI's --apply, with `--import` preloads. */
+function applyCli(s, m, preloads = [], env = {}) {
+  const r = spawnSync(process.execPath, [...preloads.flatMap((p) => ['--import', pathToFileURL(p).href]), MIGRATE, '--apply', '--root', m.now, '--harness', H, '--core-dir', s.coreDir],
+    { encoding: 'utf8', env: { ...process.env, ...env } });
+  let json = null;
+  try { json = JSON.parse(r.stdout); } catch { /* not JSON: the failure went to stderr */ }
+  return { status: r.status, json, stderr: r.stderr, out: r.stdout + r.stderr };
+}
+
+// Reads of the project's manifest fail with EIO while the migration marker is down. Each failed read
+// is logged with whether the metrics marker's state write and the manifest re-sign are on its stack.
+const MANIFEST_READ_FAULT = `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const { FAULT_FILE, FAULT_MARKER, FAULT_LOG } = process.env;
+const original = fs.readFileSync;
+fs.readFileSync = (p, ...rest) => {
+  if (p === FAULT_FILE && fs.existsSync(FAULT_MARKER)) {
+    const stack = new Error('fault site').stack;
+    fs.appendFileSync(FAULT_LOG, JSON.stringify({ markerPass: stack.includes('markMetricsEverExternal'), resign: stack.includes('rebindMovedControlFiles') }) + '\\n');
+    throw Object.assign(new Error('synthetic read failure'), { code: 'EIO' });
+  }
+  return original(p, ...rest);
+};
+syncBuiltinESMExports();
+`;
+
+/** Install the manifest read fault in a sandbox; returns the preload path, its env, and a reader for its log. */
+function manifestReadFault(s, m) {
+  const preload = join(s.base, 'manifest-read-fault.mjs');
+  const log = join(s.base, 'manifest-read-fault.log');
+  writeFileSync(preload, MANIFEST_READ_FAULT);
+  return { preload, env: { FAULT_FILE: m.manifest, FAULT_MARKER: m.marker, FAULT_LOG: log },
+    hits: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []) };
+}
+
+/** Every failed read came from the metrics marker's moved pass, and one of them was the manifest re-sign. */
+function assertFaultSites(hits) {
+  assert.ok(hits.length > 0, 'fixture: the fault fired');
+  assert.ok(hits.every((h) => h.markerPass), `fixture: every failed read is in the metrics marker's state write: ${JSON.stringify(hits)}`);
+  assert.ok(hits.some((h) => h.resign), `fixture: the manifest re-sign was reached: ${JSON.stringify(hits)}`);
+}
+
+test('a carry failure in the metrics marker\'s moved pass leaves applyMigration as STATE_MOVE_CARRY_FAILED naming the file, not as a metrics-marker failure', async () => {
+  const s = sandbox();
+  try {
+    const m = legacyRegisteredAfterMove(s);
+    const fault = manifestReadFault(s, m);
+    const saved = Object.fromEntries(Object.keys(fault.env).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, fault.env);
+    const original = fs.readFileSync;
+    await import(pathToFileURL(fault.preload).href);
+    let outcome;
+    try { outcome = migrationOutcome(s, m); }
+    finally {
+      fs.readFileSync = original; syncBuiltinESMExports();
+      for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+    assertFaultSites(fault.hits());
+    assert.deepEqual(outcome, { threw: { code: 'STATE_MOVE_CARRY_FAILED', file: 'workspace.json' } });
+    assert.ok(existsSync(m.marker), 'the marker stays, as after a carry failure at the manifest update');
+    assert.equal(existsSync(join(m.state, RECEIPT)), false, 'no receipt');
+    assert.deepEqual(readFileSync(m.stampPath), m.oldStamp, 'the stamp still names the old folder');
+  } finally { s.cleanup(); }
+});
+
+test('the migrate CLI exits 2 naming the file when the metrics marker\'s moved pass cannot carry it', () => {
+  const s = sandbox();
+  try {
+    const m = legacyRegisteredAfterMove(s);
+    const fault = manifestReadFault(s, m);
+    const r = applyCli(s, m, [fault.preload], fault.env);
+    assertFaultSites(fault.hits());
+    assert.equal(r.json?.code, undefined, `no relabelled result: ${r.out}`);
+    assert.equal(r.status, 2, r.out);
+    assert.match(r.stderr, /could not carry workspace\.json: EIO/);
+    assert.ok(existsSync(m.marker), 'the marker stays');
+  } finally { s.cleanup(); }
+});
+
+test('at a moved project, a metrics marker that cannot be written still holds the migration as METRICS_MARKER_UNPERSISTED and the CLI exits 3', () => {
+  const s = sandbox();
+  try {
+    const m = legacyRegisteredAfterMove(s);
+    // A folder in the marker file's place makes its write fail after the moved pass has handed back the folder.
+    mkdirSync(join(m.state, 'metrics-ever-external.txt'), { recursive: true });
+    const r = applyCli(s, m);
+    assert.equal(r.status, 3, r.out);
+    assert.deepEqual({ status: r.json?.status, code: r.json?.code }, { status: 'legacy-held', code: 'METRICS_MARKER_UNPERSISTED' }, r.out);
+    assert.ok(existsSync(m.marker), 'the marker stays');
+    assert.equal(existsSync(join(m.state, RECEIPT)), false, 'no receipt');
   } finally { s.cleanup(); }
 });
