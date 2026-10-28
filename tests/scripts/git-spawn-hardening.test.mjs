@@ -1,16 +1,17 @@
 // A repository's own .git/config can name programs for git to run: core.fsmonitor names a
-// command git starts whenever it reads the index, and hooks run on push. CORE asks git about
-// project folders it does not own, so every git spawn turns those off. Each fixture repository
+// command git starts whenever it reads the index, hooks run on push, and a filter driver runs when
+// status hashes a worktree file. CORE asks git about project folders it does not own, so every git
+// spawn turns off the monitor and hooks, and each status call blanks the filter drivers. Each fixture repository
 // here names a program that leaves a marker file in the test's temp folder; the CORE function
 // must answer as before and the marker must never appear.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, existsSync, utimesSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { trackedProjectFiles } from '../../plugins/core/skills/core/scripts/project-state.mjs';
-import { ensureLibDir, ensureStoreIgnores, trackedGenerated, METRICS_IGNORE } from '../../plugins/core/skills/core/scripts/store-ignores.mjs';
+import { ensureLibDir, ensureStoreIgnores, trackedGenerated, METRICS_IGNORE, gitFilterOffArgs } from '../../plugins/core/skills/core/scripts/store-ignores.mjs';
 import { pluginTreeDirty } from '../../plugins/core/skills/core/scripts/artifact-provenance.mjs';
 import { applyMigration } from '../../plugins/core/skills/core/scripts/migrate-workspace-state.mjs';
 import { resolveMemoryProjectRoot } from '../../plugins/core/skills/core/scripts/project-slug.mjs';
@@ -159,4 +160,127 @@ test('the collab files probe passes on a pushable repository without running its
     assert.equal(existsSync(f.marker), false, 'the monitor program did not run');
     assert.equal(existsSync(hookMarker), false, 'the repository\'s pre-push hook did not run');
   } finally { f.cleanup(); }
+});
+
+// A filter driver named in the repository's config runs when git hashes a worktree file to compare it
+// with the index, which `git status` does for any file whose stat data changed. Each fixture commits a
+// file under `* filter=x`, then names the driver (so building the fixture runs nothing) and moves the
+// file's modification time so status has to read its content.
+const FILTER_KINDS = {
+  // A clean filter that passes content through unchanged, so a status that runs it still reads clean.
+  clean: (marker) => `#!/bin/sh\n: > '${marker}'\ncat\n`,
+  // A long-running filter that never answers git's handshake; git starts it before failing.
+  process: (marker) => `#!/bin/sh\n: > '${marker}'\nexit 0\n`,
+};
+
+function filteredRepo(kind, { submodule = false } = {}) {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'git-spawn-filter-')));
+  const repo = join(base, 'repo');
+  const marker = join(base, 'filter-ran');
+  const driver = join(base, 'filter.sh');
+  writeFileSync(driver, FILTER_KINDS[kind](marker), { mode: 0o755 });
+  const make = (dir) => {
+    mkdirSync(dir);
+    git(dir, 'init', '-q');
+    writeFileSync(join(dir, '.gitattributes'), '* filter=x\n');
+    writeFileSync(join(dir, 'a.txt'), 'same\n');
+    git(dir, 'add', '--', '.gitattributes', 'a.txt');
+    git(dir, 'commit', '-qm', 'fixture');
+  };
+  let target = repo;
+  if (submodule) {
+    // The parent has no filter of its own; the driver is named only in the submodule's config.
+    make(join(base, 'sub-src'));
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    writeFileSync(join(repo, 'top.txt'), 'top\n');
+    git(repo, 'add', '--', 'top.txt');
+    git(repo, 'commit', '-qm', 'fixture');
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', join(base, 'sub-src'), 'sm');
+    git(repo, 'commit', '-qm', 'submodule');
+    target = join(repo, 'sm');
+  } else {
+    make(repo);
+  }
+  git(target, 'config', `filter.x.${kind}`, driver);
+  const moved = new Date(Date.now() - 3600_000);
+  utimesSync(join(target, 'a.txt'), moved, moved);
+  assert.equal(existsSync(marker), false, 'fixture control: building the fixture ran no filter');
+  return { base, repo, target, marker, cleanup: () => rmSync(base, { recursive: true, force: true }) };
+}
+
+/** Calls fn, returning its result or the error it threw, so the marker can be checked first. */
+const attempt = (fn) => { try { return { value: fn() }; } catch (error) { return { error }; } };
+
+for (const kind of Object.keys(FILTER_KINDS)) {
+  test(`pluginTreeDirty reads clean and dirty trees without running a ${kind} filter the repository names`, { skip: SKIP }, () => {
+    const f = filteredRepo(kind);
+    try {
+      const clean = attempt(() => pluginTreeDirty(f.repo, f.repo));
+      assert.equal(existsSync(f.marker), false, `the ${kind} filter did not run on the clean read`);
+      assert.deepEqual(clean, { value: false }, 'a clean tree with a touched file reads clean');
+      writeFileSync(join(f.repo, 'a.txt'), 'changed\n');
+      const dirty = attempt(() => pluginTreeDirty(f.repo, f.repo));
+      assert.equal(existsSync(f.marker), false, `the ${kind} filter did not run on the dirty read`);
+      assert.deepEqual(dirty, { value: true }, 'a changed tracked file reads dirty');
+    } finally { f.cleanup(); }
+  });
+
+  test(`the collab files probe reads status without running a ${kind} filter the repository names`, { skip: SKIP }, async () => {
+    const f = filteredRepo(kind);
+    try {
+      const row = await probe({ filesRepo: f.repo });
+      assert.equal(existsSync(f.marker), false, `the ${kind} filter did not run`);
+      assert.deepEqual(row.evidence.find((e) => e.source === 'git-status').value, { parseable: true, uncommitted_count: 0 }, 'status still reads, and the touched file is not counted');
+    } finally { f.cleanup(); }
+  });
+}
+
+test('pluginTreeDirty and the collab files probe do not run a filter named in a submodule\'s own config', { skip: SKIP }, async () => {
+  const f = filteredRepo('clean', { submodule: true });
+  try {
+    const dirty = attempt(() => pluginTreeDirty(f.repo, f.repo));
+    assert.equal(existsSync(f.marker), false, 'the submodule\'s filter did not run from pluginTreeDirty');
+    assert.deepEqual(dirty, { value: false }, 'the parent still reads clean');
+    const row = await probe({ filesRepo: f.repo });
+    assert.equal(existsSync(f.marker), false, 'the submodule\'s filter did not run from the probe');
+    assert.equal(row.evidence.find((e) => e.source === 'git-status').value.parseable, true, 'status still reads');
+  } finally { f.cleanup(); }
+});
+
+test('gitFilterOffArgs blanks each driver the config names, and none when there are none', { skip: SKIP }, () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'git-spawn-filter-args-')));
+  try {
+    const repo = join(base, 'repo');
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+    assert.deepEqual(gitFilterOffArgs(repo, env), [], 'no drivers, no settings');
+    git(repo, 'config', 'filter.a.b.clean', 'x');
+    git(repo, 'config', 'filter.a.b.smudge', 'x');
+    git(repo, 'config', 'filter.Up.process', 'x');
+    const blank = (name) => ['-c', `filter.${name}.clean=`, '-c', `filter.${name}.smudge=`, '-c', `filter.${name}.process=`, '-c', `filter.${name}.required=false`];
+    assert.deepEqual(gitFilterOffArgs(repo, env), [...blank('a.b'), ...blank('Up')], 'a dotted name is kept whole, and case is kept');
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test('a filter driver name holding = stops the status call instead of being written as a -c key', { skip: SKIP }, async () => {
+  const f = filteredRepo('clean');
+  try {
+    // Written as `-c filter.<name>.clean=`, this name would set filter.y.process to a command.
+    git(f.repo, 'config', `filter.y.process=: > '${f.marker}' #.clean`, 'x');
+    writeFileSync(join(f.repo, '.gitattributes'), '* filter=y\n');
+    assert.throws(() => gitFilterOffArgs(f.repo), /cannot be passed to git -c/);
+    assert.throws(() => pluginTreeDirty(f.repo, f.repo), /cannot be passed to git -c/, 'the dirty check fails closed');
+    const row = await probe({ filesRepo: f.repo });
+    assert.equal(existsSync(f.marker), false, 'no filter ran');
+    assert.match(row.evidence.find((e) => e.source === 'git-status').value.error, /cannot be passed to git -c/, 'the probe reports status as unread');
+  } finally { f.cleanup(); }
+});
+
+test('gitFilterOffArgs throws when git cannot read the config', () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'git-spawn-filter-args-')));
+  try {
+    assert.throws(() => gitFilterOffArgs(join(base, 'missing')), /could not list filter drivers/);
+  } finally { rmSync(base, { recursive: true, force: true }); }
 });

@@ -56,11 +56,31 @@ export function folderChain(root, rel) {
 const refuse = (code, why) => { throw Object.assign(new Error(`cache folder refused: ${why}`), { code }); };
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 /**
- * Arguments for a git spawn, led by settings that keep the repository's own config from naming a
- * program for git to run: no file-system monitor command, no hooks folder, no untracked cache.
- * Every git spawn in the plugin builds its arguments here.
+ * Arguments for a git spawn, led by three settings that override the repository's own config: no
+ * file-system monitor command (core.fsmonitor), no hooks folder (core.hooksPath), and no untracked
+ * cache (core.untrackedCache). Every git spawn in the plugin builds its arguments here; a call that
+ * compares worktree files with the index also takes gitFilterOffArgs. Any other setting in the
+ * repository's config still applies.
  */
 export const gitSafeArgs = (args) => ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NULL_DEVICE}`, '-c', 'core.untrackedCache=false', ...args];
+/**
+ * `-c` settings that blank every filter driver the config for `dir` names (clean, smudge and process
+ * commands empty, required false), for a git call that compares worktree files with the index: that
+ * compare runs a driver's clean or process command on any file whose stat data changed. The names are
+ * read with `git config` under `env`, which must be the environment the call itself gets so both read
+ * the same config files; reading config runs nothing. Throws when the names cannot be read, or when a
+ * name holds `=` and so cannot be written as a `-c` key.
+ */
+export function gitFilterOffArgs(dir, env = process.env) {
+  const r = spawnSync('git', gitSafeArgs(['-C', dir, 'config', '-z', '--name-only', '--get-regexp', '^filter\\.']), { encoding: 'utf8', timeout: 5000, env });
+  if (r.status === 1) return [];   // no filter.* keys
+  if (r.status !== 0) throw new Error(`git config could not list filter drivers: ${r.status ?? r.error?.code ?? 'failed'}`);
+  const names = new Set(r.stdout.split('\0').map((key) => key.slice('filter.'.length, key.lastIndexOf('.'))).filter(Boolean));
+  return [...names].flatMap((name) => {
+    if (name.includes('=')) throw new Error(`filter driver name cannot be passed to git -c: ${JSON.stringify(name)}`);
+    return ['clean=', 'smudge=', 'process=', 'required=false'].flatMap((setting) => ['-c', `filter.${name}.${setting}`]);
+  });
+}
 /** `env` with the system git config switched off; every other variable is passed as given. */
 export const gitSafeEnv = (env = process.env) => ({ ...env, GIT_CONFIG_NOSYSTEM: '1' });
 /** The process environment without inherited GIT_* settings, and with system and global git config switched off. */

@@ -45,7 +45,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { gitSafeArgs } from '../store-ignores.mjs';
+import { gitFilterOffArgs, gitSafeArgs } from '../store-ignores.mjs';
 
 export const SCHEMA_VERSION = '1.0.0';
 export const CAPABILITY_ID = 'target-surface-collab-files';
@@ -57,8 +57,11 @@ function expandTilde(p) {
   return p;
 }
 
-// Run a git command under cwd; return { stdout, ok, error }. The repository's own config cannot name a
-// program for git to run; the environment is inherited, so the dry-run push uses the account's credentials.
+// Run a git command under cwd; return { stdout, ok, error }. gitSafeArgs turns off the repository's
+// file-system monitor command, hooks folder and untracked cache, and the status call also blanks its
+// filter drivers; any other setting in the repository's config still applies. Unlike the plugin's other
+// git calls, these do not set GIT_CONFIG_NOSYSTEM: the environment is inherited as it is, so system
+// config is read and the dry-run push uses the account's credentials and transport settings.
 function gitRun(args, cwd) {
   try {
     const stdout = execFileSync('git', gitSafeArgs(args), {
@@ -184,7 +187,17 @@ export async function probe(opts = {}) {
   });
 
   // --- Proof 3: working tree state parseable ---
-  const statusResult = gitRun(['--no-optional-locks', 'status', '--porcelain'], repoPath)   // observe only: never refresh the index or take its lock;
+  // --no-optional-locks keeps git from taking the index lock and writing a refreshed index back to disk.
+  // Git still refreshes the index in memory, hashing each file whose stat data changed, and that hash
+  // runs any filter driver the attributes name: no optional locks does not mean no programs run. The
+  // gitFilterOffArgs settings blank those drivers, and --ignore-submodules=dirty keeps git from starting
+  // a status inside each submodule, whose own config those settings do not cover.
+  let statusResult;
+  try {
+    statusResult = gitRun([...gitFilterOffArgs(repoPath), '--no-optional-locks', 'status', '--porcelain', '--ignore-submodules=dirty'], repoPath);
+  } catch (e) {
+    statusResult = { stdout: null, ok: false, error: e.message };
+  }
   if (!statusResult.ok) {
     evidence.push({
       source: 'git-status',
