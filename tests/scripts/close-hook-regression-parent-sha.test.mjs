@@ -60,9 +60,9 @@ function registeredStore() {
   return { store, idxPath, idxDir };
 }
 
-// The code at the parent SHA resolves ~/.core from os.homedir() (HOME), which the isolated runner
-// leaves pointing at the real account; point it at the runner's disposable one, or that old code
-// writes close-pass-last.log and a global state-cache lock into the real ~/.core.
+// The code at the parent SHA resolves ~/.core from os.homedir() (HOME). The isolated runner already points
+// HOME at its disposable account home; this sets it again so a run of this file that inherits a HOME other
+// than that home cannot let the old code write close-pass-last.log and a global state-cache lock there.
 const ACCOUNT = process.env.CORE_TEST_ACCOUNT_HOME;
 const accountEnv = ACCOUNT ? { ...process.env, HOME: ACCOUNT, USERPROFILE: ACCOUNT } : process.env;
 // That old code also writes these into the disposable ~/.core. Where the runner's write deny holds they are
