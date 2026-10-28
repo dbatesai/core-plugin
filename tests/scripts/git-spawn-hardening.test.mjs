@@ -352,3 +352,124 @@ test('gitFilterOffArgs throws when git cannot read the config', () => {
     assert.throws(() => gitFilterOffArgs(join(base, 'missing')), /could not list filter drivers/);
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
+
+// The collab files probe checks where it is before it acts: a configured path that is not the top of
+// its own repository stops the probe after `rev-parse`, and a destination that is not declared, or not
+// the one declared, stops the dry-run push. The repository hardening above already keeps the planted
+// monitor and push hooks from running even when git does run, so the markers here show only that no
+// planted program ran; what tells a skipped command from a hardened one is GIT_TRACE, which names each
+// git command the probe started.
+
+/** Runs the probe with GIT_TRACE writing to a fresh file; returns the row and each git command started. */
+async function tracedProbe(base, opts) {
+  const trace = join(base, `git-trace-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`);
+  const keys = ['GIT_TRACE', 'CORE_COLLAB_FILES_EXPECTED_REMOTE'];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  delete process.env.CORE_COLLAB_FILES_EXPECTED_REMOTE;
+  process.env.GIT_TRACE = trace;
+  try {
+    const row = await probe(opts);
+    const started = existsSync(trace)
+      ? readFileSync(trace, 'utf8').split('\n').map((l) => /trace: built-in: git (\S+)/.exec(l)?.[1]).filter(Boolean)
+      : [];
+    return { row, started };
+  } finally {
+    for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+  }
+}
+
+/** Plants a pre-push hook in the hooks folder and, where git supports it, one defined in config. */
+function plantPushHooks(f) {
+  const fileHook = join(f.base, 'file-pre-push-ran');
+  writeFileSync(join(f.repo, '.git', 'hooks', 'pre-push'), `#!/bin/sh\n: > '${fileHook}'\nexit 1\n`, { mode: 0o755 });
+  const configHook = join(f.base, 'config-pre-push-ran');
+  if (CONFIG_HOOKS) plantConfigHook(f.repo, 'pre-push', configHook);
+  return [fileHook, configHook];
+}
+
+test('the collab files probe runs no git command after rev-parse when the configured path is a subfolder of a repository', { skip: SKIP }, async () => {
+  const f = plantedRepo({ 'sub/a.txt': 'x\n' });
+  try {
+    const remote = join(f.base, 'origin.git');
+    execFileSync('git', ['init', '-q', '--bare', remote], { stdio: 'ignore' });
+    git(f.repo, 'remote', 'add', 'origin', remote);
+    const hooks = plantPushHooks(f);
+    const { row, started } = await tracedProbe(f.base, { filesRepo: join(f.repo, 'sub'), expectedRemote: remote });
+    assert.deepEqual(started, ['rev-parse'], `only rev-parse ran; git started: ${JSON.stringify(started)}`);
+    assert.equal(row.identity_status, 'DEGRADED');
+    const rootEv = row.evidence.find((e) => e.source === 'git-repo-root');
+    assert.equal(rootEv.value.matches, false, 'the root mismatch is recorded');
+    assert.equal(rootEv.weight, 'conflicting');
+    const statusEv = row.evidence.find((e) => e.source === 'git-status');
+    assert.equal(statusEv?.value.attempted, false, `status is recorded as not attempted: ${JSON.stringify(statusEv)}`);
+    assert.match(statusEv.value.note, /root/, 'the note says the root did not match');
+    const pushEv = row.evidence.find((e) => e.source === 'git-push-dry-run');
+    assert.equal(pushEv?.value.attempted, false, `push is recorded as not attempted: ${JSON.stringify(pushEv)}`);
+    assert.equal(pushEv.value.unproven_code, 'target_surface_write_unproven');
+    assert.equal(pushEv.weight, 'conflicting');
+    assert.equal(row.evidence.find((e) => e.source === 'git-remote'), undefined, 'the remote was not read');
+    assert.equal(existsSync(f.marker), false, 'the monitor program did not run');
+    for (const h of hooks) assert.equal(existsSync(h), false, `${h} did not run`);
+  } finally { f.cleanup(); }
+});
+
+test('the collab files probe reads status but does not push when no destination is declared', { skip: SKIP }, async () => {
+  const f = hookRepo();
+  try {
+    const hooks = plantPushHooks(f);
+    const { row, started } = await tracedProbe(f.base, { filesRepo: f.repo });
+    assert.ok(started.includes('status'), `status still ran; git started: ${JSON.stringify(started)}`);
+    assert.ok(started.includes('remote'), `the remote was read; git started: ${JSON.stringify(started)}`);
+    assert.equal(started.includes('push'), false, `no push ran; git started: ${JSON.stringify(started)}`);
+    assert.equal(row.identity_status, 'DEGRADED');
+    assert.equal(row.evidence.find((e) => e.source === 'git-status').value.parseable, true, 'status still reads');
+    const remoteEv = row.evidence.find((e) => e.source === 'git-remote');
+    assert.equal(remoteEv.value.unverified_code, 'target_surface_destination_undeclared');
+    const pushEv = row.evidence.find((e) => e.source === 'git-push-dry-run');
+    assert.equal(pushEv.value.attempted, false, `push is recorded as not attempted: ${JSON.stringify(pushEv)}`);
+    assert.equal(pushEv.value.unproven_code, 'target_surface_write_unproven');
+    assert.match(pushEv.value.note, /no destination is declared/);
+    for (const h of hooks) assert.equal(existsSync(h), false, `${h} did not run`);
+  } finally { f.cleanup(); }
+});
+
+test('the collab files probe does not push when origin is not the declared destination', { skip: SKIP }, async () => {
+  const f = hookRepo();
+  try {
+    const hooks = plantPushHooks(f);
+    const declared = 'git@example.com:someone/else.git';
+    const { row, started } = await tracedProbe(f.base, { filesRepo: f.repo, expectedRemote: declared });
+    assert.ok(started.includes('status'), `status still ran; git started: ${JSON.stringify(started)}`);
+    assert.equal(started.includes('push'), false, `no push ran; git started: ${JSON.stringify(started)}`);
+    assert.equal(row.identity_status, 'DEGRADED');
+    const remoteEv = row.evidence.find((e) => e.source === 'git-remote');
+    assert.deepEqual([remoteEv.value.matches, remoteEv.value.expected], [false, declared]);
+    const pushEv = row.evidence.find((e) => e.source === 'git-push-dry-run');
+    assert.equal(pushEv.value.attempted, false, `push is recorded as not attempted: ${JSON.stringify(pushEv)}`);
+    assert.equal(pushEv.value.unproven_code, 'target_surface_write_unproven');
+    assert.match(pushEv.value.note, /does not match/);
+    for (const h of hooks) assert.equal(existsSync(h), false, `${h} did not run`);
+  } finally { f.cleanup(); }
+});
+
+test('the collab files probe does not push when the repository has no origin to check', { skip: SKIP }, async () => {
+  const f = hookRepo();
+  try {
+    git(f.repo, 'remote', 'remove', 'origin');
+    const { row, started } = await tracedProbe(f.base, { filesRepo: f.repo, expectedRemote: f.remote });
+    assert.equal(started.includes('push'), false, `no push ran; git started: ${JSON.stringify(started)}`);
+    assert.equal(row.identity_status, 'DEGRADED');
+    const pushEv = row.evidence.find((e) => e.source === 'git-push-dry-run');
+    assert.equal(pushEv.value.attempted, false, `push is recorded as not attempted: ${JSON.stringify(pushEv)}`);
+  } finally { f.cleanup(); }
+});
+
+test('the collab files probe still runs the dry-run push when origin is the declared destination', { skip: SKIP }, async () => {
+  const f = hookRepo();
+  try {
+    const { row, started } = await tracedProbe(f.base, { filesRepo: f.repo, expectedRemote: f.remote });
+    assert.deepEqual(started.filter((c) => c !== 'receive-pack' && c !== 'config'), ['rev-parse', 'status', 'remote', 'push'], `git started: ${JSON.stringify(started)}`);
+    assert.equal(row.evidence.find((e) => e.source === 'git-push-dry-run').value.ok, true);
+    assert.equal(row.identity_status, 'PASS');
+  } finally { f.cleanup(); }
+});
