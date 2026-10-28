@@ -756,10 +756,12 @@ function fullMigration({ root, harness, coreDir, table, now, seen }) {
       }
 
       // The migrated manifest keeps the old workspace id as project_id (export
-      // pseudonym continuity) and the pointer's opt-outs.
+      // pseudonym continuity) and the pointer's opt-outs. The root pointer is unsigned, so only its
+      // `false` values carry: it can switch capture off in signed state, never on, and an opt-out
+      // from either the pointer or the legacy manifest stands.
       const pointer = readJson(join(real, 'workspace.json'), {});
       const carry = {};
-      for (const k of ['metrics_enabled', 'turn_capture']) if (typeof pointer[k] === 'boolean') carry[k] = pointer[k];
+      for (const k of ['metrics_enabled', 'turn_capture']) if (pointer?.[k] === false) carry[k] = false;
       if (live) {
         const legacy = readJson(join(coreDir, 'workspaces', live.workspace_id, 'workspace.json'), {});
         const { workspace_id: _id, path: _path, project_path: _pp, ...kept } = legacy && typeof legacy === 'object' ? legacy : {};

@@ -176,6 +176,58 @@ test('migration copies every legacy byte, verifies it, and a re-run is a no-op',
   } finally { s.cleanup(); }
 });
 
+test('migration never carries a root pointer true into the signed manifest', () => {
+  const { s, p, table } = migrationFixture();
+  try {
+    writeFileSync(join(p, 'workspace.json'), JSON.stringify({ workspace_id: 'legacy', metrics_enabled: true, turn_capture: true }));
+    const r = applyMigration({ root: p, harness: 'claude-code', coreDir: s.coreDir, table });
+    assert.equal(r.status, 'migrated');
+    const m = readManifest({ root: p, harness: 'claude-code', coreDir: s.coreDir });
+    assert.notEqual(m.metrics_enabled, true, 'the unsigned pointer switched metrics on in signed state');
+    assert.notEqual(m.turn_capture, true, 'the unsigned pointer switched turn capture on in signed state');
+  } finally { s.cleanup(); }
+});
+
+test('migration keeps a legacy manifest opt-out when the root pointer says true', () => {
+  const { s, p, table } = migrationFixture();
+  try {
+    writeFileSync(join(s.coreDir, 'workspaces', 'legacy', 'workspace.json'), JSON.stringify({ workspace_id: 'legacy', agent_name: 'Plover', metrics_enabled: false, turn_capture: false }));
+    writeFileSync(join(p, 'workspace.json'), JSON.stringify({ workspace_id: 'legacy', metrics_enabled: true, turn_capture: true }));
+    const r = applyMigration({ root: p, harness: 'claude-code', coreDir: s.coreDir, table });
+    assert.equal(r.status, 'migrated');
+    const m = readManifest({ root: p, harness: 'claude-code', coreDir: s.coreDir });
+    assert.equal(m.metrics_enabled, false, 'the unsigned pointer overrode the signed metrics opt-out');
+    assert.equal(m.turn_capture, false, 'the unsigned pointer overrode the signed turn-capture opt-out');
+  } finally { s.cleanup(); }
+});
+
+test('migration carries a root pointer false for both switches, over a legacy true', () => {
+  const { s, p, table } = migrationFixture();
+  try {
+    writeFileSync(join(s.coreDir, 'workspaces', 'legacy', 'workspace.json'), JSON.stringify({ workspace_id: 'legacy', agent_name: 'Plover', metrics_enabled: true, turn_capture: true }));
+    writeFileSync(join(p, 'workspace.json'), JSON.stringify({ workspace_id: 'legacy', metrics_enabled: false, turn_capture: false }));
+    const r = applyMigration({ root: p, harness: 'claude-code', coreDir: s.coreDir, table });
+    assert.equal(r.status, 'migrated');
+    const m = readManifest({ root: p, harness: 'claude-code', coreDir: s.coreDir });
+    assert.equal(m.metrics_enabled, false, "the pointer's metrics opt-out carries");
+    assert.equal(m.turn_capture, false, "the pointer's turn-capture opt-out carries");
+  } finally { s.cleanup(); }
+});
+
+test('migration without a root pointer leaves both switches as the legacy manifest had them', () => {
+  const { s, p, table } = migrationFixture();
+  try {
+    rmSync(join(p, 'workspace.json'));
+    const r = applyMigration({ root: p, harness: 'claude-code', coreDir: s.coreDir, table });
+    assert.equal(r.status, 'migrated');
+    assert.equal(r.live, 'legacy', 'the most recently active duplicate is live');
+    const m = readManifest({ root: p, harness: 'claude-code', coreDir: s.coreDir });
+    assert.equal(m.agent_name, 'Plover');
+    assert.equal(m.metrics_enabled, undefined);
+    assert.equal(m.turn_capture, undefined);
+  } finally { s.cleanup(); }
+});
+
 test('the old pointer, the moved note and the index marks wait until every harness on the path has migrated', () => {
   const { s, p, table } = migrationFixture();
   try {
