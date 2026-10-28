@@ -493,6 +493,25 @@ test('a moved project whose bootstrap record cannot be opened (mode 000) complet
   } finally { if (boot) try { chmodSync(boot, 0o644); } catch { /* gone */ } s.cleanup(); }
 });
 
+test('a bootstrap record that turns unreadable between the first look and the locked re-read is reported unreadable, and the move completes', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const boot = join(m.dir, BOOT);
+    let reads = 0;
+    const r = withReadFile((read, path, ...rest) => {
+      if (String(path) === boot && ++reads === 2) throw Object.assign(new Error('synthetic permission failure'), { code: 'EACCES' });
+      return read(path, ...rest);
+    }, () => touchProject(s.coreDir, { root: m.now, harness: H }));
+    assert.ok(reads >= 2, 'fixture: the locked re-read was reached');
+    const ev = r.events.find((e) => e.kind === 'state-moved');
+    assert.ok(ev, 'the move completes');
+    assert.deepEqual(ev.resigned, [{ name: WS, status: 're-signed' }, { name: BOOT, status: 'unreadable', code: 'EACCES' }]);
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified', 'the stamp advanced');
+    nothingSetAside(m.dir);
+  } finally { s.cleanup(); }
+});
+
 test('a control file whose lock is held throws STATE_MOVE_CARRY_FAILED and leaves the stamp; the move finishes once the lock is free', () => {
   const s = sandbox();
   try {
