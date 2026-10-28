@@ -102,6 +102,15 @@ test('the home-env fixture refuses a CORE_TEST_ACCOUNT_HOME the runner did not m
   });
 });
 
+// Where the deny does not bind (the hosted Windows runner, root), the after-run entry check is the only guard. The
+// fixture lifts the deny itself, so this runs on every platform; its own test passes, so the exit status is the check's.
+test('a write the deny does not stop is caught by the after-run entry check, which names the file and fails the run', () => {
+  const r = run(FIX('unguarded-write'), { CORE_SUITE_ALLOW_UNENFORCED_DENY: '1' });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stdout, /controls passed/);
+  assert.match(r.stderr, /^isolated suite: the suite left new entries in the protected ~\/\.core: left-by-test\.txt$/m);
+});
+
 // Source-level guards for two Windows-only defects; the behavioral proof is a run of the runner on Windows.
 test('the control probes import the preload as a file URL, and a failed control unwinds through finally', () => {
   const src = readFileSync(RUNNER, 'utf8');
