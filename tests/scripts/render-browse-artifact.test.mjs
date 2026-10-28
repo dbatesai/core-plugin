@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { symlinkSync, realpathSync } from 'node:fs';
+import { stageLostName } from '../helpers/lost-name-lookup.mjs';
 // A junction needs no privilege on Windows, and it is what an unprivileged process can plant there.
 const DIR_LINK = process.platform === 'win32' ? 'junction' : 'dir';
 
@@ -1195,4 +1196,31 @@ test('a hard-linked cache file inside the project is refused before it is read',
       (e) => e.code === 'CACHE_OUTSIDE_PROJECT' && /single-named/.test(e.message));
     assert.equal(ran, 0);
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});
+
+// Two renders sharing one --metrics-cache: one replaces the cache by rename while the other looks it
+// up. The lookup that lands on the replaced copy (nlink 0) looks again and reads the cache.
+test('metrics cache: a cache replaced by rename while it is looked up is read, not refused as a second name', async (t) => {
+  const { root } = fixtureProject();
+  let race = null;
+  try {
+    const cachePath = join(root, 'ops', 'metrics-cache.json');
+    await resolveMetricsForRender(root, {
+      metricsProvider: async () => ({ report: 'CACHED REPORT', mechanics: { status: 'WORKING' } }),
+      metricsCachePath: cachePath, generatedAt: '2026-01-01T00:00:00.000Z',
+    });
+    race = stageLostName(cachePath);
+    let got = null, error = null;
+    try {
+      got = await resolveMetricsForRender(root, {
+        metricsProvider: async () => { throw new Error('live metrics must not run when the cache exists'); },
+        metricsCachePath: cachePath, generatedAt: '2026-01-01T01:00:00.000Z',
+      });
+    } catch (e) { error = e; }
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.equal(error, null, `refused while another render's rename was in flight: ${error?.message}`);
+    assert.equal(got.cached, true);
+    assert.equal(got.report, 'CACHED REPORT');
+  } finally { race?.restore(); rmSync(root, { recursive: true, force: true }); }
 });

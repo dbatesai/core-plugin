@@ -3,11 +3,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, readdirSync, statSync, existsSync } from 'node:fs';
+import fs from 'node:fs';
 import cp, { execFileSync, spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { ensureStoreIgnores } from '../../plugins/core/skills/core/scripts/store-ignores.mjs';
+import { ensureStoreIgnores, ensureLibDir, assertOrdinaryLeaf } from '../../plugins/core/skills/core/scripts/store-ignores.mjs';
+import { stageLostName } from '../helpers/lost-name-lookup.mjs';
 import { stampFile } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
 import { loadFreshIndex, generateSummaryIndex } from '../../plugins/core/skills/core/scripts/generate-summary-index.mjs';
 import { writeEnrichment } from '../../plugins/core/skills/core/scripts/enrichment-sidecar.mjs';
@@ -432,4 +434,104 @@ test('a per-turn writer only makes sure the ignore file is there: git is never r
     assert.deepEqual(calls, [], 'git was never run on the per-turn path');
     assert.equal(readFileSync(join(root, '_sessions', '.gitignore'), 'utf8'), '# mine\n', "the user's file is left alone");
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// A name another process replaces by rename can be looked up as the copy that just lost its name
+// (nlink 0). Each check below looks the name up again and judges what it holds now.
+function lostNameRoot() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'core-lost-name-')));
+  mkdirSync(join(root, '_memories'));
+  return root;
+}
+
+test('the cache folder ignore file replaced by rename while it is looked up is judged by what its name holds now', (t) => {
+  const root = lostNameRoot();
+  let race = null;
+  try {
+    const lib = ensureLibDir(root);
+    race = stageLostName(join(lib, '.gitignore'));
+    let error = null;
+    try { ensureLibDir(root); } catch (e) { error = e; }
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.equal(error, null, `refused while another writer's rename was in flight: ${error?.message}`);
+  } finally { race?.restore(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a file about to be written, replaced by rename while it is looked up, is still an ordinary file', (t) => {
+  const root = lostNameRoot();
+  const file = join(root, '_memories', 'day.jsonl');
+  writeFileSync(file, '{}\n');
+  let race = null;
+  try {
+    race = stageLostName(file);
+    let error = null;
+    try { assertOrdinaryLeaf(file); } catch (e) { error = e; }
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.equal(error, null, `refused while another writer's rename was in flight: ${error?.message}`);
+  } finally { race?.restore(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("CORE's own ignore file, replaced by rename while the check looks it up, is read and reported clean", (t) => {
+  const root = lostNameRoot();
+  let race = null;
+  try {
+    assert.deepEqual(ensureStoreIgnores(root), [], 'written fresh');
+    mkdirSync(join(root, '.git'));   // a repository at the root, so the ignore file is examined
+    race = stageLostName(join(root, '_memories', '.gitignore'));
+    const problems = ensureStoreIgnores(root);
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.deepEqual(problems, []);
+  } finally { race?.restore(); rmSync(root, { recursive: true, force: true }); }
+});
+
+// The cache folder's ignore file is published by rename on the first write, and the name is looked up
+// once more after that rename. A lookup that lands on the copy another writer just replaced (nlink 0)
+// looks again, so a first write racing another first writer is not refused as a second name.
+test('the cache folder ignore file replaced by rename right after it is first published is judged by what its name holds now', (t) => {
+  const root = lostNameRoot();
+  let race = null;
+  try {
+    const ignore = join(root, '_memories', '_lib', '.gitignore');
+    race = stageLostName(ignore);
+    let error = null;
+    try { ensureLibDir(root); } catch (e) { error = e; }
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.equal(error, null, `refused while another writer's rename was in flight: ${error?.message}`);
+    assert.equal(readFileSync(ignore, 'utf8').trim().split('\n').at(-1), '*', 'the ignore file is in place');
+  } finally { race?.restore(); rmSync(root, { recursive: true, force: true }); }
+});
+
+// A name whose every lookup answers with a copy that has lost its name is looked up a bounded number of
+// times, and what the last lookup returned is judged: still nlink 0, so the file is refused, never taken
+// as an ordinary file and never taken as absent.
+test('a file whose name never settles is refused after a bounded number of lookups', (t) => {
+  const root = lostNameRoot();
+  const file = join(root, '_memories', 'day.jsonl');
+  writeFileSync(file, '{}\n');
+  const copy = join(root, '_memories', 'day.copy');
+  writeFileSync(copy, '{}\n');
+  const fd = fs.openSync(copy, 'r');
+  let lost;
+  try { fs.unlinkSync(copy); lost = fs.fstatSync(fd); } catch { lost = null; } finally { fs.closeSync(fd); }
+  if (!lost || lost.nlink !== 0) { rmSync(root, { recursive: true, force: true }); t.skip('this filesystem does not leave an open copy with nlink 0 once its name is removed'); return; }
+  const realLstat = fs.lstatSync;
+  let lookups = 0;
+  fs.lstatSync = function lstatNeverSettles(path, ...rest) {
+    if (String(path) === file) { lookups++; return lost; }
+    return realLstat.call(this, path, ...rest);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.equal(lost.nlink, 0, 'fixture control: an open copy whose name is gone has nlink 0');
+    assert.throws(() => assertOrdinaryLeaf(file), (e) => e.code === 'FILE_UNSAFE', 'refused, not taken as fine or as absent');
+    assert.equal(lookups, 11, 'one lookup and ten more, then the answer is judged');
+  } finally {
+    fs.lstatSync = realLstat;
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

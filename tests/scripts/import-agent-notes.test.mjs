@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { importAgentNotes } from '../../plugins/core/skills/core/scripts/import-agent-notes.mjs';
 import { linkFolder, linkFile, FILE_LINK_SKIP } from '../helpers/links.mjs';
+import { stageLostName } from '../helpers/lost-name-lookup.mjs';
 
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 function setup() {
@@ -274,4 +275,21 @@ test('a staging folder that already exists under the chosen name is not this cal
     assert.equal(readFileSync(join(taken, 'keep.md'), 'utf8'), 'not ours\n');
     void agent;
   } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+// Two sessions starting at once both run the import, and each one saves the receipt by rename. A run
+// whose lookup of the receipt lands on the copy the other just replaced (nlink 0) looks again.
+test('a receipt replaced by rename while the import looks it up is judged by what its name holds now', (t) => {
+  const { base, home, root, agent } = setup();
+  let race = null;
+  try {
+    importAgentNotes({ root, home });
+    race = stageLostName(join(agent, 'import-receipt.json'));
+    let r = null, error = null;
+    try { r = importAgentNotes({ root, home }); } catch (e) { error = e; }
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.equal(error, null, `refused while another session's rename was in flight: ${error?.message}`);
+    assert.equal(r.status, 'ok');
+  } finally { race?.restore(); rmSync(base, { recursive: true, force: true }); }
 });

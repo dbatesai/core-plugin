@@ -1,11 +1,13 @@
 /** Reserved local hook/scratch/cache artifacts. This creates no enrollment or identity state. */
-import { lstatSync, realpathSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { realpathSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, resolve, join, dirname, sep } from 'node:path';
 import { trackedProjectFiles, trackedStateFiles, STATE_DIRNAME, LEGACY_STATE_DIRNAME } from './project-state.mjs';
+import { lstatSettledSync } from './fs-atomic.mjs';
 
 function refuse() { throw Object.assign(new Error('Project artifact target is not safe'), { code: 'project-artifact-unsafe-target' }); }
+// A name another process is replacing by rename (the import receipt, the cache ignore file) is looked up again before it is judged.
 function statOrMissing(path) {
-  try { return lstatSync(path); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+  try { return lstatSettledSync(path); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
 }
 function physicalDirectory(path) {
   const st = statOrMissing(path);

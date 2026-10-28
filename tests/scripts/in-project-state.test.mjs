@@ -18,6 +18,7 @@ import { operationalMetricsDir } from '../../plugins/core/skills/core/scripts/lo
 import { appendRows } from '../../plugins/core/skills/core/scripts/capability-history.mjs';
 import { acquireFileLock, inspectFileLock, releaseFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
 import { linkFolder, linkFile, FILE_LINK_SKIP } from '../helpers/links.mjs';
+import { stageLostName } from '../helpers/lost-name-lookup.mjs';
 
 const SCRIPTS = fileURLToPath(new URL('../../plugins/core/skills/core/scripts/', import.meta.url));
 const HOOKS = fileURLToPath(new URL('../../plugins/core/skills/core/hooks/', import.meta.url));
@@ -2319,4 +2320,28 @@ test('a scaffold.log that is a link is not written through, and the scaffold say
     updateManifest({ root: q, harness: H, coreDir: s.coreDir, fields: { agent_name: 'Finch' } });
     assert.equal(initMetrics({ projectDir: q, home: s.home, env }).scaffold_log, 'written', 'positive: an ordinary log is written');
   } finally { s.cleanup(); }
+});
+
+// An older install still running may replace a legacy file by rename while the migration walks the
+// legacy workspace. The walk that checks every entry is an ordinary single-named file looks a name up
+// again when its lookup lands on the copy that just lost its name (nlink 0), so the file is migrated,
+// not held as a second name. The plan's own listing reads the name first and does not judge it, so the
+// race is staged on the next lookup, the check that every legacy entry is ordinary.
+test('a legacy file replaced by rename while the migration walks the workspace is migrated, not held', (t) => {
+  const { s, p, table } = migrationFixture();
+  const racing = join(s.coreDir, 'workspaces', 'legacy', 'notes', 'racing.md');
+  mkdirSync(dirname(racing), { recursive: true });
+  writeFileSync(racing, 'racing note\n');
+  let race = null;
+  try {
+    race = stageLostName(racing, 'rename', { after: 1 });
+    const r = applyMigration({ root: p, harness: H, coreDir: s.coreDir, table });
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a replaced copy visible to an open lookup'); return; }
+    assert.equal(r.status, 'migrated', `held while another writer's rename was in flight: ${JSON.stringify(r)}`);
+    const receipt = JSON.parse(readFileSync(stateFile(p, RECEIPT_NAME), 'utf8'));
+    const copied = receipt.files.find((f) => f.from === racing);
+    assert.ok(copied, 'the racing file is in the receipt');
+    assert.equal(readFileSync(copied.to, 'utf8'), 'racing note\n');
+  } finally { race?.restore(); s.cleanup(); }
 });

@@ -30,12 +30,12 @@
 
 import {
   existsSync, readFileSync, writeFileSync, mkdirSync,
-  readdirSync, chmodSync, lstatSync,
+  readdirSync, chmodSync,
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { todayUTC, operationalMetricsDir, trustedMetricsDir } from './log-event.mjs';
-import { atomicWriteFileSync } from './fs-atomic.mjs';
+import { atomicWriteFileSync, lstatSettledSync } from './fs-atomic.mjs';
 import { CLASSIFIER_VERSION, PROXY_VERSION, CLASSIFIED_SCHEMA_VERSION } from './classify-turns.mjs';
 import { isCliEntry } from './cli-entry.mjs';
 import { detectStateHarness } from './project-state.mjs';
@@ -216,7 +216,7 @@ export function computePrecision(labeledTurns) {
 // Strict readiness reads distinguish genuine absence from unknown evidence and
 // refuse links before traversing them. Explicit worksheet writers keep their existing policy.
 function calibrationReadKind(path) {
-  try { return lstatSync(path); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+  try { return lstatSettledSync(path); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
 }
 function requireCalibrationReadFile(st) {
   if (!st || !st.isFile() || st.isSymbolicLink() || st.nlink !== 1) {

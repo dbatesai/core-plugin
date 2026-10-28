@@ -53,7 +53,7 @@ import { existsSync, readdirSync, readFileSync, lstatSync, copyFileSync, statSyn
 import { dirname, join, relative, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { atomicWriteFileSync } from './fs-atomic.mjs';
+import { atomicWriteFileSync, lstatSettledSync } from './fs-atomic.mjs';
 import { isCliEntry } from './cli-entry.mjs';
 import {
   canonical, defaultCoreDir, stateDir, updateManifest, readManifest, readCaptureOptOuts, detectStateHarness, assertHarnessName, resolveProjectRoot,
@@ -101,9 +101,12 @@ function legacyFolderState(path) {
   try { const st = lstatSync(path); return st.isDirectory() && !st.isSymbolicLink() ? 'folder' : 'other'; }
   catch (e) { return e.code === 'ENOENT' ? 'absent' : 'other'; }
 }
-/** 'file' (an ordinary single-named file), 'absent', or 'other' (a link, a second name, a FIFO, not examinable). */
+/**
+ * 'file' (an ordinary single-named file), 'absent', or 'other' (a link, a second name, a FIFO, not examinable).
+ * An older install still running may be replacing the file by rename, so the name is looked up again before it is judged.
+ */
 function legacyLeafState(path) {
-  try { const st = lstatSync(path); return st.isFile() && !st.isSymbolicLink() && st.nlink === 1 ? 'file' : 'other'; }
+  try { const st = lstatSettledSync(path); return st.isFile() && !st.isSymbolicLink() && st.nlink === 1 ? 'file' : 'other'; }
   catch (e) { return e.code === 'ENOENT' ? 'absent' : 'other'; }
 }
 function isRealFolder(path) { try { const st = lstatSync(path); return st.isDirectory() && !st.isSymbolicLink(); } catch { return false; } }
@@ -131,7 +134,7 @@ function listFiles(dir, { strict = false } = {}) {
     for (const n of names) {
       const p = join(d, n);
       let st;
-      try { st = lstatSync(p); }
+      try { st = lstatSettledSync(p); }
       catch (e) { if (strict) throw new LegacyStateError('LEGACY_UNREADABLE', p, `cannot stat (${e.code || e.message})`); continue; }
       if (strict && st.isSymbolicLink()) throw new LegacyStateError('LEGACY_SYMLINK', p, 'symlink inside the legacy workspace');
       // A file with a second name is the same bytes living somewhere else; a FIFO or device would

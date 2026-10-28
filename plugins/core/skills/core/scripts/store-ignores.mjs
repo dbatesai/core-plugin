@@ -12,7 +12,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileS
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { STATE_DIRNAME } from './state-dirname.mjs';
-import { renameWithRetrySync } from './fs-atomic.mjs';
+import { renameWithRetrySync, lstatSettledSync } from './fs-atomic.mjs';
 
 const HEADER = '# Written by CORE: its own working files in this folder, never project content.\n';
 // The names CORE actually writes for each rule: git is asked about these, so an exact exception a
@@ -127,10 +127,13 @@ export function ensureRealFolders(base, rel, options) {
   return join(base, ...parts);
 }
 
-/** A file about to be written is either absent or an ordinary single-named file; a link or anything else throws FILE_UNSAFE. */
+/**
+ * A file about to be written is either absent or an ordinary single-named file; a link or anything else throws FILE_UNSAFE.
+ * A name another process is replacing or removing is looked up again before it is judged.
+ */
 export function assertOrdinaryLeaf(path) {
   let st;
-  try { st = lstatSync(path); } catch (e) { if (e.code === 'ENOENT') return; throw Object.assign(new Error(`file refused: could not be examined (${e.code})`), { code: 'FILE_UNSAFE' }); }
+  try { st = lstatSettledSync(path); } catch (e) { if (e.code === 'ENOENT') return; throw Object.assign(new Error(`file refused: could not be examined (${e.code})`), { code: 'FILE_UNSAFE' }); }
   if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) throw Object.assign(new Error('file refused: a link, a second name or not a regular file'), { code: 'FILE_UNSAFE' });
 }
 
@@ -156,7 +159,9 @@ export function ensureLibDir(projectRoot) {
   else if (state !== 'real') refuse('cache-folder-unsafe', state);
   const ignore = join(lib, '.gitignore');
   let st = null;
-  try { st = lstatSync(ignore); } catch (e) { if (e.code !== 'ENOENT') refuse('cache-ignore-unsafe', `ignore file could not be examined (${e.code})`); }
+  // Racing first writers each publish the ignore file by rename, so its name is looked up again
+  // when a lookup lands on a copy another writer just replaced.
+  try { st = lstatSettledSync(ignore); } catch (e) { if (e.code !== 'ENOENT') refuse('cache-ignore-unsafe', `ignore file could not be examined (${e.code})`); }
   if (!st) {
     // Written whole under a name _memories already ignores, then renamed into place: a concurrent process never finds the
     // ignore file half-written, and nothing is ever written into _lib before its ignore file exists. Racing writers put down
@@ -164,7 +169,7 @@ export function ensureLibDir(projectRoot) {
     const tmp = join(projectRoot, '_memories', `.lib-ignore.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`);
     writeFileSync(tmp, HEADER + '*\n', { flag: 'wx', mode: 0o600 });
     publishWhole(tmp, ignore);
-    st = lstatSync(ignore);
+    st = lstatSettledSync(ignore);
   }
   if (st) {
     if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) refuse('cache-ignore-unsafe', 'its ignore file is a link, a second name or not a file');
@@ -208,7 +213,7 @@ function visibleToGit(root, rel, dir, rules) {
   if (repo === 'unknown') return ['(could not check: the project\'s .git could not be examined)'];
   let text;
   try {
-    const st = lstatSync(join(dir, '.gitignore'));
+    const st = lstatSettledSync(join(dir, '.gitignore'));   // an editor or git may be replacing it
     if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) return ['(its .gitignore is a link, a second name or not a file, so git does not use it as written)'];
     text = readFileSync(join(dir, '.gitignore'), 'utf8');   // the one read; everything below uses it
   } catch (e) { return [`(could not check: ${e.code})`]; }

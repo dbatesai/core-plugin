@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { captureTurnEvidence, captureCustodyProblem } from '../../plugins/core/skills/core/scripts/turn-capture.mjs';
 import { linkFolder, linkFile, FILE_LINK_SKIP } from '../helpers/links.mjs';
+import { stageLostName } from '../helpers/lost-name-lookup.mjs';
 
 const ENV = { CORE_METRICS_ENABLED: '1', CORE_TURN_CAPTURE: '1' };
 const NOW = '2026-10-05T00:00:00Z';
@@ -217,3 +218,18 @@ test('a lock generation that is a FIFO, or whose metadata cannot be read, is ref
     });
   }
 }
+
+// A purge removes the health file while a capture outside its lock checks custody. A lookup that
+// lands between the two finds the removed copy (nlink 0); looked up again, the name is absent.
+test('a health file removed while custody is checked is judged absent, not refused as a second name', (t) => {
+  const s = setup();
+  let race = null;
+  try {
+    assert.equal(capture(s.root).written, true);
+    race = stageLostName(join(s.root, '_metrics', 'turn-capture-health.json'), 'unlink');
+    const problem = captureCustodyProblem(s.root, { healthOnly: true });
+    race.restore();
+    if (!race.reached) { t.skip('this filesystem does not leave a removed copy visible to an open lookup'); return; }
+    assert.equal(problem, null);
+  } finally { race?.restore(); s.cleanup(); }
+});
