@@ -232,7 +232,7 @@ test('the stream dir self-excludes from git: first capture plants a .gitignore c
 
 // ---------- permissions ----------
 
-test('stream dir 0700 and row file 0600 on POSIX', { skip: IS_WIN }, () => {
+test('stream dir 0700 and row file 0600 on POSIX', { skip: IS_WIN && 'file permission modes are POSIX' }, () => {
   const root = mkdtempSync(join(tmpdir(), 'tc-perm-'));
   try {
     const project = makeProject(root);

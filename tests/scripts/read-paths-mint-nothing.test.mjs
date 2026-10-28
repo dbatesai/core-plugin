@@ -114,7 +114,7 @@ test('the metrics gate answers OFF, never throws, when the project list is malfo
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
-test('the metrics gate also answers OFF on a project list it has no permission to read', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+test('the metrics gate also answers OFF on a project list it has no permission to read', { skip: process.platform === 'win32' ? 'file permission modes are POSIX' : process.getuid?.() === 0 ? 'root is not bound by file permission modes' : false }, async () => {
   const { metricsEnabled } = await import('../../plugins/core/skills/core/scripts/log-event.mjs');
   const { chmodSync } = await import('node:fs');
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'gate-')));

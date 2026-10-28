@@ -2,12 +2,12 @@ import { registerFixtureProject } from './registered-project-fixture.mjs';
 import { operationalMetricsDir } from '../../plugins/core/skills/core/scripts/log-event.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, chmodSync, realpathSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, chmodSync, realpathSync, linkSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { trustedTestTmpRoot, registryEnvFor } from './trusted-test-tmp.mjs';
-import { linkFolder } from '../helpers/links.mjs';
+import { linkFolder, linkFile, FILE_LINK_SKIP } from '../helpers/links.mjs';
 import {
   runPackage, loadOrCreateSalt, makeSeal, storeCensus, retrievalStats, computeDeltas,
   buildLeakPatterns, leakScanDir, verifyZipMagic, zipStaging, workspaceMetrics, selfTestStats,
@@ -267,16 +267,15 @@ test('a package run keeps its key and history in the project, leaves the old glo
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a package key or history that is a link or has a second name is never read or written through', { skip: process.platform === 'win32' }, async () => {
-  const { symlinkSync, linkSync } = await import('node:fs');
-  const { appendHistory } = await import('../../plugins/core/skills/core/scripts/metrics-package.mjs');
-  for (const shape of ['link', 'second name']) {
+const UNSAFE_PACKAGE_FILES = { link: [FILE_LINK_SKIP, linkFile], 'second name': [false, linkSync] };
+for (const [shape, [skip, plant]] of Object.entries(UNSAFE_PACKAGE_FILES)) {
+  test(`a package key or history that ${shape === 'link' ? 'is a link' : 'has a second name'} is never read or written through`, { skip }, async () => {
+    const { appendHistory } = await import('../../plugins/core/skills/core/scripts/metrics-package.mjs');
     const root = mkdtempSync(join(tmpdir(), 'mp-unsafe-'));
     try {
       const dir = join(root, 'state'); mkdirSync(dir);
       const foreignKey = join(root, 'foreign-key'), foreignHist = join(root, 'foreign-history');
       writeFileSync(foreignKey, 'b'.repeat(64) + '\n'); writeFileSync(foreignHist, '{"a":1}\n');
-      const plant = (target, at) => shape === 'link' ? symlinkSync(target, at) : linkSync(target, at);
       plant(foreignKey, join(dir, 'salt'));
       assert.throws(() => loadOrCreateSalt(dir), (e) => e.code === 'package-key-unsafe', shape);
       plant(foreignHist, join(dir, 'history.jsonl'));
@@ -285,8 +284,8 @@ test('a package key or history that is a link or has a second name is never read
       assert.equal(readFileSync(foreignKey, 'utf8'), 'b'.repeat(64) + '\n');
       assert.equal(readFileSync(foreignHist, 'utf8'), '{"a":1}\n', `${shape}: nothing appended to the other file`);
     } finally { rmSync(root, { recursive: true, force: true }); }
-  }
-});
+  });
+}
 
 test('a rotated key starts a new baseline, even when the first run after rotation never ships', async () => {
   const { appendHistory } = await import('../../plugins/core/skills/core/scripts/metrics-package.mjs');
@@ -438,7 +437,7 @@ test('--all packages the healthy project and records the broken one in coverage'
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('--all records a project whose _memories links outside it as unavailable, and reads nothing through the link', { skip: process.platform === 'win32' }, () => {
+test('--all records a project whose _memories links outside it as unavailable, and reads nothing through the link', () => {
   const root = mkdtempSync(join(tmpdir(), 'mp-all-link-'));
   try {
     const home = makeFixtureHome(root);
@@ -449,7 +448,7 @@ test('--all records a project whose _memories links outside it as unavailable, a
     const linked = join(root, 'linked');
     mkdirSync(linked, { recursive: true });
     writeFileSync(join(linked, 'PROJECT.md'), '# L\n');
-    symlinkSync('../outside-target', join(linked, '_memories'));
+    linkFolder(outside, join(linked, '_memories'));
     const outsideBefore = readdirSync(outside).sort().map(n => `${n}:${readFileSync(join(outside, n), 'utf8')}`);
     const linkedBefore = readdirSync(linked).sort();
     writeFileSync(join(home, '.core', 'index.json'), JSON.stringify([
@@ -468,7 +467,7 @@ test('--all records a project whose _memories links outside it as unavailable, a
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('--all naming a linked-store project as the scratch project refuses it before any scratch is made there', { skip: process.platform === 'win32' }, () => {
+test('--all naming a linked-store project as the scratch project refuses it before any scratch is made there', () => {
   const root = mkdtempSync(join(tmpdir(), 'mp-all-link-scratch-'));
   try {
     const home = makeFixtureHome(root);
@@ -815,14 +814,13 @@ test("with no --out the package lands in the project's _outputs/metrics-package/
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('the default destination is refused when _outputs links outside the project; nothing lands outside', { skip: process.platform === 'win32' }, async () => {
-  const { symlinkSync } = await import('node:fs');
+test('the default destination is refused when _outputs links outside the project; nothing lands outside', () => {
   const root = mkdtempSync(join(tmpdir(), 'mp-test-'));
   const outside = mkdtempSync(join(tmpdir(), 'mp-outside-'));
   try {
     const home = makeFixtureHome(root);
     const project = makeFixtureProject(root, { plant: true });
-    symlinkSync(outside, join(project, '_outputs'));
+    linkFolder(outside, join(project, '_outputs'));
     const result = runPackage([project, '--home', home]);
     assert.equal(result.exit, 2);
     assert.match(result.error, /not a real folder/);

@@ -37,7 +37,7 @@ function fixture(route,harness){
  if(route==='root-not-writable')fs.chmodSync(root,0o555);
  return {base,home,coreDir,root,cleanup(){if(route==='root-not-writable')fs.chmodSync(root,0o755);fs.rmSync(base,{recursive:true,force:true});}};
 }
-for(const harness of ['claude-code','codex'])for(const route of routes)test(`${harness}: actual writers ${route}; history preserved and no account fallback writes`,{skip:route==='root-not-writable'&&(process.platform==='win32'||process.getuid?.()===0)},()=>{
+for(const harness of ['claude-code','codex'])for(const route of routes)test(`${harness}: actual writers ${route}; history preserved and no account fallback writes`,{skip:route==='root-not-writable'&&(process.platform==='win32'?'folder permission modes are POSIX':process.getuid?.()===0&&'root is not bound by folder permission modes')},()=>{
  const c=fixture(route,harness);try{
   const reason=route==='migrating-dangling'?'migrating':route;
   const {root,home,coreDir}=c,env={CORE_HARNESS:harness,CORE_METRICS_ENABLED:'1'};

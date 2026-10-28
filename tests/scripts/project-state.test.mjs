@@ -16,6 +16,7 @@ const DIR_LINK = process.platform === 'win32' ? 'junction' : 'dir';
 
 const isWin = process.platform === 'win32';
 const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+const MODES_SKIP = isWin ? 'folder permission modes are POSIX' : isRoot ? 'root is not bound by folder permission modes' : false;
 
 function sandbox() {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'pstate-')));
@@ -171,7 +172,7 @@ test('hot and durable state both stay in the project, synced folder or not', () 
     }
   } finally { s.cleanup(); }
 });
-test('a read-only project root keeps all its state in ~/.core/local', { skip: isWin || isRoot }, () => {
+test('a read-only project root keeps all its state in ~/.core/local', { skip: MODES_SKIP }, () => {
   const s = sandbox();
   const p = mk(s.home, 'Projects', 'RO');
   try {
@@ -484,16 +485,23 @@ test('old path and its parent both gone (unmounted drive, re-clone) asks instead
   } finally { s.cleanup(); }
 });
 
-test('the install secret is created once, mode 0600, and reused', { skip: isWin }, () => {
+test('the install secret is created once and reused', () => {
   const s = sandbox();
   try {
     const a = ensureInstallIdentity({ coreDir: s.coreDir });
     const b = ensureInstallIdentity({ coreDir: s.coreDir });
     assert.equal(a.installId, b.installId);
     assert.ok(a.secret.equals(b.secret));
-    assert.equal(statSync(join(s.coreDir, 'install-secret')).mode & 0o777, 0o600);
     assert.ok(existsSync(join(s.coreDir, 'install-id')));
     assert.equal(dirname(join(s.coreDir, 'install-id')), s.coreDir);
+  } finally { s.cleanup(); }
+});
+
+test('the install secret is mode 0600', { skip: isWin && 'file permission modes are POSIX' }, () => {
+  const s = sandbox();
+  try {
+    ensureInstallIdentity({ coreDir: s.coreDir });
+    assert.equal(statSync(join(s.coreDir, 'install-secret')).mode & 0o777, 0o600);
   } finally { s.cleanup(); }
 });
 

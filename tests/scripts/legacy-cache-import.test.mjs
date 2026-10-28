@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { linkFolder } from '../helpers/links.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const url = (name) => pathToFileURL(join(REPO, 'plugins/core/skills/core/scripts', name)).href;
@@ -168,20 +169,20 @@ control('verified source absence creates no current-byte baseline and remains di
   assert.deepEqual(sc.readProjectCache(root).files,{});assert.equal(ld.detectStore(root).files[0].classification,'no-baseline');
 `);
 
-test('different-spelling source is held without rewriting or importing an unused baseline', { skip: process.platform === 'win32' }, () => {
+test('different-spelling source is held without rewriting or importing an unused baseline', () => {
   const s = fixture();
   try {
-    const alias = join(s.base, 'alias');fs.symlinkSync(s.root,alias);
+    const alias = join(s.base, 'alias');linkFolder(s.root,alias);
     s.run(`writeSource({[unit]:oldStamp});const r=sc.importLegacyProjectCache(${JSON.stringify(alias)},{apply:true});assert.equal(r.status,'held');assert.equal(r.reason,'selected-evidence-held');assert.equal(fs.existsSync(cache),false);`);
   } finally { s.clean(); }
 });
 
-test('exact alias key imports to existing consumers; reader and stamper compatibility preserved', { skip: process.platform === 'win32' }, () => {
+test('exact alias key imports to existing consumers; reader and stamper compatibility preserved', () => {
   const s = fixture();
   try {
-    const alias = join(s.base, 'alias');fs.symlinkSync(s.root,alias);
+    const alias = join(s.base, 'alias');linkFolder(s.root,alias);
     s.run(`
-      const alias=${JSON.stringify(alias)},aliasUnit=alias+'/_memories/decision.md';writeSource({[aliasUnit]:oldStamp});
+      const alias=${JSON.stringify(alias)},aliasUnit=join(alias,'_memories','decision.md');writeSource({[aliasUnit]:oldStamp});
       assert.equal(sc.cacheCustodyProblem(alias),null,'physical alias custody remains valid');
       const imported=sc.importLegacyProjectCache(alias,{apply:true});assert.equal(imported.status,'verified');
       assert.deepEqual(sc.readProjectCache(alias).files[aliasUnit],oldStamp);
@@ -231,7 +232,7 @@ control('unresolved local alternate key is retained without shadowing it with a 
   const r=importOld({apply:true});assert.equal(r.status,'held');assert.equal(fs.readFileSync(cache,'utf8'),before);
 `);
 
-test('nonregular cache data is refused before byte selection, separate from mutex publication', { skip: process.platform === 'win32' }, () => {
+test('nonregular cache data is refused before byte selection, separate from mutex publication', { skip: isWin && 'mkfifo is POSIX' }, () => {
   const s = fixture();
   try {
     fs.mkdirSync(dirname(s.cache),{recursive:true});

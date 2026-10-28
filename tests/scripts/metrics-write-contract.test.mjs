@@ -7,6 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { FILE_LINK_SKIP } from '../helpers/links.mjs';
 
 const scripts = join(dirname(fileURLToPath(import.meta.url)), '../../plugins/core/skills/core/scripts');
 const scriptUrl = name => pathToFileURL(join(scripts, name)).href;
@@ -187,7 +188,7 @@ test('classified append failure is non-OK and reports zero confirmed written rec
   assert.equal(result.total, 1, 'classification result is retained separately from persistence');
 });
 
-test('a classified day file that is a link is not appended through', { skip: process.platform === 'win32' }, t => {
+test('a classified day file that is a link is not appended through', { skip: FILE_LINK_SKIP }, t => {
   const f = fixture(t);
   const result = f.evaluate(classificationSetup() + `
     const outside=join(home,'outside.jsonl');
