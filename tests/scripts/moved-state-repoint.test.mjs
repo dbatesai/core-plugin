@@ -750,6 +750,42 @@ test('a move back to the original folder after a failed carry reads the original
   } finally { s.cleanup(); }
 });
 
+test('a move back to the original folder after a failed carry, before the folder is registered again: a write is refused and a read finds nothing, with no byte changed anywhere', () => {
+  const s = sandbox();
+  try {
+    const { p } = seededBound(s, 'Projects', 'A');
+    const projectId = noticeSeen(s, p);
+    const b = join(s.base, 'Projects', 'B');
+    failedHop(s, p, b, BOOT);
+    renameSync(b, p);
+    const dir = join(p, '_core', H);
+    const rows = readProjects(s.coreDir);
+    assert.deepEqual(rows.map((e) => e.path), [b], 'precondition: the failed hop left only the row for the folder it moved to');
+    assert.equal(classifyStamp({ root: p, harness: H, coreDir: s.coreDir }).status, 'verified', 'precondition: the stamp still names this folder');
+    const before = { ws: pair(p, WS), boot: pair(p, BOOT), stamp: readFileSync(join(dir, 'stamp')), via: readVia(dir), names: readdirSync(dir).sort() };
+    assert.ok(before.via, 'precondition: the failed hop left its move-via record');
+
+    const err = thrown(() => stateDir({ root: p, harness: H, coreDir: s.coreDir, forWrite: true }));
+    assert.equal(err?.code, 'STATE_NO_PROJECT_PLACE', 'a write is refused');
+    assert.equal(err.reason, 'unregistered');
+    assert.equal(stateDir({ root: p, harness: H, coreDir: s.coreDir }), null, 'a read is handed no state directory');
+    assert.equal(readManifest({ root: p, harness: H, coreDir: s.coreDir }), null, 'no manifest is read, neither this folder\'s nor one signed for the other');
+
+    assert.deepEqual(pair(p, WS), before.ws, 'the manifest and its MAC are unchanged');
+    assert.deepEqual(pair(p, BOOT), before.boot, 'the bootstrap record and its MAC are unchanged');
+    assert.deepEqual(readFileSync(join(dir, 'stamp')), before.stamp, 'the stamp is unchanged');
+    assert.deepEqual(readVia(dir), before.via, 'the move-via record is kept, not consumed');
+    assert.deepEqual(readdirSync(dir).sort(), before.names, 'nothing was added to or removed from the state folder');
+    nothingSetAside(dir);
+    assert.equal(existsSync(b), false, 'nothing was created at the other folder');
+    assert.equal(existsSync(join(s.coreDir, 'local')), false, 'no machine-local state was created');
+    assert.deepEqual(readProjects(s.coreDir), rows, 'the registry is unchanged');
+
+    registerProject(s.coreDir, p);
+    assert.equal(readManifest({ root: p, harness: H, coreDir: s.coreDir })?.project_id, projectId, 'once registered again, the original manifest is read');
+  } finally { s.cleanup(); }
+});
+
 test('a move-via write that fails throws STATE_MOVE_CARRY_FAILED before any MAC changes and reports the temp file it left; a rerun finishes', () => {
   const s = sandbox();
   try {
