@@ -3,14 +3,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, chmodSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, chmodSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { isRunnerHome } from '../helpers/disposable-home.mjs';
 import { fileURLToPath } from 'node:url';
 
 const RUNNER = fileURLToPath(new URL('../../scripts/release/run-suite-isolated.mjs', import.meta.url));
 const FIX = (n) => `tests/isolated-controls/${n}.control.mjs`;
-const run = (file) => spawnSync(process.execPath, [RUNNER, file], { cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '', CORE_TEST_ACCOUNT_HOME: '', NODE_TEST_CONTEXT: undefined } });
+const run = (file, extra = {}) => spawnSync(process.execPath, [RUNNER, file], { cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '', CORE_TEST_ACCOUNT_HOME: '', NODE_TEST_CONTEXT: undefined, ...extra } });
 const skip = process.platform === 'win32' || (process.getuid && process.getuid() === 0);
 
 test('a test that writes into the protected ~/.core fails the run, with EACCES before any file exists', { skip }, () => {
@@ -29,6 +30,26 @@ test('a test that writes only to the shared test root passes, and the controls r
 test('a spawned node process resolves the same protected account home, so a stray write there is refused too', { skip }, () => {
   const r = run(FIX('child-stray-write'));
   assert.equal(r.status, 0, r.stdout + r.stderr);   // the fixture asserts the child got EACCES
+});
+
+// The OS account record's home, read in a node process without the test preload. Read-only.
+function realAccountHome() {
+  const r = spawnSync(process.execPath, ['-e', "process.stdout.write(require('node:os').userInfo().homedir)"],
+    { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '', CORE_TEST_ACCOUNT_HOME: '' }, timeout: 20000 });
+  assert.ok(r.status === 0 && r.stdout.trim(), `could not read the real account home (${r.stderr || r.status})`);
+  return r.stdout.trim();
+}
+
+test('HOME, USERPROFILE and os.homedir() name the disposable home in a test and in a process it spawns; no marker reaches the real home', { skip }, () => {
+  const real = realAccountHome();
+  const name = `.core-runner-probe-${randomBytes(8).toString('hex')}`;
+  const r = run(FIX('home-env'), { CORE_RUNNER_PROBE_NAME: name });
+  // Markers sit beside the real ~/.core, never in it; any that landed are removed by their exact random name, and named.
+  const leaked = readdirSync(real).filter((n) => n.startsWith(`${name}-`));
+  for (const n of leaked) rmSync(join(real, n), { force: true });
+  assert.deepEqual(leaked, [], `markers reached the real account home ${real}`);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /controls passed/);
 });
 
 // Source-level guards for two Windows-only defects; the behavioral proof is a run of the runner on Windows.
