@@ -1,10 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, realpathSync, renameSync, cpSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, realpathSync, renameSync, cpSync } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerProject, touchProject, settleState } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
-import { writePinSigned, readPinSigned, updateManifest } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp } from '../../plugins/core/skills/core/scripts/project-state.mjs';
 import { stampFile, hashText, readProjectCache, projectCachePath } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
 
 const H = 'claude-code';
@@ -129,5 +132,290 @@ test('a pin that names a folder outside the old root is left as it was and repor
     const ev = r.events.find((e) => e.kind === 'state-moved');
     assert.ok(ev.repointed.pins.some((x) => x.status === 'left-outside-old-root'));
     assert.equal(readPinSigned({ dir: join(moved, '_core', H, 'metrics'), root: moved, coreDir: s.coreDir }), null, 'no pin is invented for the new root');
+  } finally { s.cleanup(); }
+});
+
+// ---------- the manifest and bootstrap record follow a move ----------
+
+const WS = 'workspace.json';
+const BOOT = 'last-bootstrap.json';
+
+/** The MAC of `name` signed together with `root`: HMAC-SHA256 over [name, root, base64(bytes)]. */
+function boundMac(coreDir, name, bytes, root) {
+  const { secret } = readInstallIdentity({ coreDir });
+  return createHmac('sha256', secret).update(JSON.stringify([name, root, Buffer.from(bytes).toString('base64')])).digest('hex');
+}
+
+/** Sign `name` in `dir` for `root`, keeping its body. */
+function bindTo(coreDir, dir, name, root) {
+  const file = join(dir, name);
+  writeFileSync(`${file}.mac`, boundMac(coreDir, name, readFileSync(file), root) + '\n');
+}
+
+/** The body and MAC of `name` in a project's state, as bytes on disk. */
+function pair(root, name) {
+  const file = join(root, '_core', H, name);
+  return { body: readFileSync(file), mac: readFileSync(`${file}.mac`, 'utf8').trim() };
+}
+
+/** A seeded project whose manifest and bootstrap record are signed for its root. */
+function seededBound(s, ...parts) {
+  const seed = seeded(s, ...parts);
+  writeBootstrap({ root: seed.p, harness: H, coreDir: s.coreDir, record: { session_started_at: null, bootstrap_completed_at: new Date(0).toISOString() } });
+  const dir = join(seed.p, '_core', H);
+  for (const name of [WS, BOOT]) bindTo(s.coreDir, dir, name, seed.p);
+  return seed;
+}
+
+/** A bound project moved within its parent and registered at the new path, ready for its first write there. */
+function movedBound(s) {
+  const { p } = seededBound(s, 'Projects', 'Old');
+  const now = join(s.base, 'Projects', 'New');
+  renameSync(p, now);
+  registerProject(s.coreDir, now);
+  const dir = join(now, '_core', H);
+  return { p, now, dir, stamp: join(dir, 'stamp'), stampBytes: readFileSync(join(dir, 'stamp')) };
+}
+
+/** Run `fn` with `fs.renameSync` replaced by `patched(original, from, to)`, as every module importing node:fs sees it. */
+function withRename(patched, fn) {
+  const original = fs.renameSync;
+  fs.renameSync = (from, to, ...rest) => patched(original, from, to, ...rest);
+  syncBuiltinESMExports();
+  try { return fn(); }
+  finally { fs.renameSync = original; syncBuiltinESMExports(); }
+}
+
+/** Run `fn` with `fs.readFileSync` replaced by `patched(original, path, ...rest)`. */
+function withReadFile(patched, fn) {
+  const original = fs.readFileSync;
+  fs.readFileSync = (path, ...rest) => patched(original, path, ...rest);
+  syncBuiltinESMExports();
+  try { return fn(); }
+  finally { fs.readFileSync = original; syncBuiltinESMExports(); }
+}
+
+/** The error `fn` throws, or null. */
+function thrown(fn) {
+  try { fn(); return null; } catch (e) { return e; }
+}
+
+const eio = () => Object.assign(new Error('synthetic write failure'), { code: 'EIO' });
+
+/** Nothing in the harness folder was set aside, and no manifest was replaced as unverified. */
+function nothingSetAside(dir) {
+  assert.equal(existsSync(join(dir, 'superseded')), false, 'nothing is set aside');
+  assert.deepEqual(readdirSync(dir).filter((n) => n.includes('.unverified-')), [], 'no manifest is set aside as unverified');
+}
+
+/** After the failed pass, a clean pass finishes the move and leaves both files signed for the new root. */
+function cleanRerunFinishes(s, now) {
+  const again = touchProject(s.coreDir, { root: now, harness: H });
+  assert.ok(again.events.some((e) => e.kind === 'state-moved'), 'the next pass finishes the move');
+  assert.equal(classifyStamp({ root: now, harness: H, coreDir: s.coreDir }).status, 'verified');
+  for (const name of [WS, BOOT]) {
+    const { body, mac } = pair(now, name);
+    assert.equal(mac, boundMac(s.coreDir, name, body, now), `${name} is signed for the new root`);
+  }
+}
+
+/** Run a move through `run` and check both files were re-signed for `now` before the stamp, bodies unchanged. Returns the paths read for the manifest. */
+function resignedBeforeStamp(s, now, run) {
+  const dir = join(now, '_core', H);
+  const before = { [WS]: pair(now, WS).body, [BOOT]: pair(now, BOOT).body };
+  const renamedTo = [];
+  const manifestReads = [];
+  const out = withRename((rename, from, to, ...rest) => { renamedTo.push(String(to)); return rename(from, to, ...rest); },
+    () => withReadFile((read, path, ...rest) => {
+      if (String(path).endsWith(WS)) manifestReads.push(String(path));
+      return read(path, ...rest);
+    }, run));
+  const macAt = [WS, BOOT].map((name) => renamedTo.indexOf(join(dir, `${name}.mac`)));
+  assert.ok(macAt.every((i) => i >= 0), 'both MAC files were rewritten');
+  const stampAt = renamedTo.indexOf(join(dir, 'stamp'));
+  assert.ok(stampAt > Math.max(...macAt), 'the stamp is written after both re-signs');
+  for (const name of [WS, BOOT]) {
+    const { body, mac } = pair(now, name);
+    assert.deepEqual(body, before[name], `${name}: the body bytes are unchanged`);
+    assert.equal(mac, boundMac(s.coreDir, name, body, now), `${name} is signed for the new root`);
+  }
+  assert.equal(classifyStamp({ root: now, harness: H, coreDir: s.coreDir }).status, 'verified');
+  return { out, manifestReads };
+}
+
+test('a move re-signs a manifest and bootstrap record bound to the old root before the stamp; the body bytes are unchanged', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const { out } = resignedBeforeStamp(s, m.now, () => touchProject(s.coreDir, { root: m.now, harness: H }));
+    const ev = out.events.find((e) => e.kind === 'state-moved');
+    assert.deepEqual(ev.resigned, [{ name: WS, status: 're-signed' }, { name: BOOT, status: 're-signed' }]);
+  } finally { s.cleanup(); }
+});
+
+test('accept-move re-signs a manifest and bootstrap record bound to the old root before the stamp, reading them back at the project folder', () => {
+  const s = sandbox();
+  try {
+    const { p } = seededBound(s, 'Drive', 'Projects', 'P');
+    const here = join(s.base, 'P');
+    renameSync(p, here);
+    rmSync(join(s.base, 'Drive'), { recursive: true, force: true });
+    registerProject(s.coreDir, here);
+    assert.equal(classifyStamp({ root: here, harness: H, coreDir: s.coreDir }).status, 'ask', 'precondition: the question is asked');
+    const { out, manifestReads } = resignedBeforeStamp(s, here, () => settleState(s.coreDir, { root: here, harness: H, decision: 'accept-move' }));
+    assert.equal(out.changed, true);
+    assert.deepEqual(out.resigned, [{ name: WS, status: 're-signed' }, { name: BOOT, status: 're-signed' }]);
+    assert.ok(manifestReads.length > 0, 'the manifest was read back');
+    for (const f of manifestReads) assert.equal(f, join(here, '_core', H, WS), 'every read of the manifest is the project folder\'s copy, not the machine-local one');
+  } finally { s.cleanup(); }
+});
+
+test('accept-move whose re-sign fails throws STATE_MOVE_CARRY_FAILED, and the verdict stays ask', () => {
+  const s = sandbox();
+  try {
+    const { p } = seededBound(s, 'Drive', 'Projects', 'P');
+    const here = join(s.base, 'P');
+    renameSync(p, here);
+    rmSync(join(s.base, 'Drive'), { recursive: true, force: true });
+    registerProject(s.coreDir, here);
+    const stamp = join(here, '_core', H, 'stamp');
+    const stampBytes = readFileSync(stamp);
+    const mac = join(here, '_core', H, `${WS}.mac`);
+    let failed = 0;
+    const err = thrown(() => withRename((rename, from, to, ...rest) => {
+      if (to === mac && !failed++) throw eio();
+      return rename(from, to, ...rest);
+    }, () => settleState(s.coreDir, { root: here, harness: H, decision: 'accept-move' })));
+    assert.equal(err?.code, 'STATE_MOVE_CARRY_FAILED');
+    assert.equal(err.file, WS);
+    assert.deepEqual(readFileSync(stamp), stampBytes, 'the stamp is unchanged');
+    assert.equal(classifyStamp({ root: here, harness: H, coreDir: s.coreDir }).status, 'ask', 'the person is asked again');
+    const rows = JSON.parse(readFileSync(join(s.coreDir, 'projects.json'), 'utf8'));
+    assert.ok(rows.some((e) => e.path === p), 'the registry row still names the old path');
+  } finally { s.cleanup(); }
+});
+
+test('a pair already bound for the new root is skipped without taking its lock', () => {
+  const s = sandbox();
+  try {
+    const { p } = seededBound(s, 'Projects', 'Old');
+    const now = join(s.base, 'Projects', 'New');
+    renameSync(p, now);
+    registerProject(s.coreDir, now);
+    const dir = join(now, '_core', H);
+    for (const name of [WS, BOOT]) bindTo(s.coreDir, dir, name, now);
+    const locks = () => readdirSync(dir).filter((n) => n.startsWith(`${WS}.lock`) || n.startsWith(`${BOOT}.lock`)).sort();
+    const locksBefore = locks();
+    const macs = { [WS]: pair(now, WS).mac, [BOOT]: pair(now, BOOT).mac };
+    const r = touchProject(s.coreDir, { root: now, harness: H });
+    const ev = r.events.find((e) => e.kind === 'state-moved');
+    assert.deepEqual(ev.resigned, [{ name: WS, status: 'already-current' }, { name: BOOT, status: 'already-current' }]);
+    assert.deepEqual(locks(), locksBefore, 'no lock generation was created for either file');
+    for (const name of [WS, BOOT]) assert.equal(pair(now, name).mac, macs[name], `${name}: the MAC is not rewritten`);
+  } finally { s.cleanup(); }
+});
+
+for (const [label, name, how] of [
+  ['the manifest MAC write fails', WS, 'throw'],
+  ['the bootstrap record MAC write fails', BOOT, 'throw'],
+  ['the manifest MAC does not read back as written', WS, 'drop'],
+]) {
+  test(`a move whose re-sign fails (${label}) throws STATE_MOVE_CARRY_FAILED naming the file and leaves the stamp; a clean rerun finishes`, () => {
+    const s = sandbox();
+    try {
+      const m = movedBound(s);
+      const mac = join(m.dir, `${name}.mac`);
+      let hit = 0;
+      const err = thrown(() => withRename((rename, from, to, ...rest) => {
+        if (to === mac && !hit++) {
+          if (how === 'throw') throw eio();
+          fs.unlinkSync(from);   // the write is lost: the old MAC stays beside the body
+          return undefined;
+        }
+        return rename(from, to, ...rest);
+      }, () => touchProject(s.coreDir, { root: m.now, harness: H })));
+      assert.equal(hit, 1, 'fixture: the MAC write was reached');
+      assert.equal(err?.code, 'STATE_MOVE_CARRY_FAILED');
+      assert.equal(err.file, name);
+      assert.deepEqual(readFileSync(m.stamp), m.stampBytes, 'the stamp bytes are unchanged');
+      assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'moved', 'the move is still pending');
+      nothingSetAside(m.dir);
+      cleanRerunFinishes(s, m.now);
+    } finally { s.cleanup(); }
+  });
+}
+
+test('a re-sign whose lock cannot be released after a good write still commits the move and names the lock', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const wsFile = join(m.dir, WS);
+    const projectId = JSON.parse(pair(m.now, WS).body).project_id;
+    let failed = 0;
+    const r = withRename((rename, from, to, ...rest) => {
+      if (String(from).startsWith(`${wsFile}.lock.g`) && String(to).endsWith('.done') && !failed++) throw eio();
+      return rename(from, to, ...rest);
+    }, () => touchProject(s.coreDir, { root: m.now, harness: H }));
+    assert.equal(failed, 1, 'fixture: the manifest lock release was reached');
+    const ev = r.events.find((e) => e.kind === 'state-moved');
+    assert.ok(ev, 'the move is reported');
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified', 'the stamp advanced');
+    assert.deepEqual(ev.resigned, [
+      { name: WS, status: 're-signed', lock: `release-failed: ${wsFile}.lock` },
+      { name: BOOT, status: 're-signed' },
+    ]);
+    const { body, mac } = pair(m.now, WS);
+    assert.equal(JSON.parse(body).project_id, projectId, 'the project keeps its identity');
+    assert.equal(mac, boundMac(s.coreDir, WS, body, m.now));
+    nothingSetAside(m.dir);
+  } finally { s.cleanup(); }
+});
+
+test('a stamp write that fails before it lands throws STATE_MOVE_CARRY_FAILED naming the stamp; one that fails after it lands counts as committed', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    let hit = 0;
+    const err = thrown(() => withRename((rename, from, to, ...rest) => {
+      if (to === m.stamp && !hit++) throw eio();
+      return rename(from, to, ...rest);
+    }, () => touchProject(s.coreDir, { root: m.now, harness: H })));
+    assert.equal(hit, 1, 'fixture: the stamp write was reached');
+    assert.equal(err?.code, 'STATE_MOVE_CARRY_FAILED');
+    assert.equal(err.file, 'stamp');
+    assert.deepEqual(readFileSync(m.stamp), m.stampBytes, 'the stamp bytes are unchanged');
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'moved');
+    nothingSetAside(m.dir);
+  } finally { s.cleanup(); }
+  const s2 = sandbox();
+  try {
+    const m = movedBound(s2);
+    let hit = 0;
+    const r = withRename((rename, from, to, ...rest) => {
+      if (to === m.stamp && !hit++) { rename(from, to, ...rest); throw eio(); }
+      return rename(from, to, ...rest);
+    }, () => touchProject(s2.coreDir, { root: m.now, harness: H }));
+    assert.equal(hit, 1, 'fixture: the stamp write was reached');
+    assert.ok(r.events.some((e) => e.kind === 'state-moved'), 'the landed stamp is the commit');
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s2.coreDir }).status, 'verified');
+    nothingSetAside(m.dir);
+  } finally { s2.cleanup(); }
+});
+
+test('a move with a path-free manifest and no bootstrap record completes and leaves both as they were', () => {
+  const s = sandbox();
+  try {
+    const { p } = seeded(s, 'Projects', 'Old');
+    const before = pair(p, WS);
+    const now = join(s.base, 'Projects', 'New');
+    renameSync(p, now);
+    registerProject(s.coreDir, now);
+    const r = touchProject(s.coreDir, { root: now, harness: H });
+    const ev = r.events.find((e) => e.kind === 'state-moved');
+    assert.ok(ev, 'the move completes');
+    assert.deepEqual(ev.resigned, [{ name: WS, status: 'legacy' }, { name: BOOT, status: 'absent' }]);
+    assert.deepEqual(pair(now, WS), before, 'the path-free manifest is not re-signed');
+    assert.equal(existsSync(join(now, '_core', H, BOOT)), false);
+    assert.equal(classifyStamp({ root: now, harness: H, coreDir: s.coreDir }).status, 'verified');
   } finally { s.cleanup(); }
 });

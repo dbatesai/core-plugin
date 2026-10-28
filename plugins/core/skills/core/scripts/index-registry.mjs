@@ -48,6 +48,7 @@ import { isCliEntry } from './cli-entry.mjs';
 import {
   canonical, classifyRegistration, resolveProjectRoot, stateDir, detectStateHarness, updateManifest, readManifest, writeBootstrap, readBootstrap,
   classifyStamp, writeStamp, STATE_DIRNAME, settleStateFolderName, adoptionCandidate, adoptForeignState, projectMigrationFence, insideMigration, repointMovedState,
+  rebindMovedControlFiles,
 } from './project-state.mjs';
 
 /**
@@ -190,8 +191,10 @@ export function touchProject(coreDir, { root, harness = detectStateHarness(), wh
 
 /**
  * Settle a 'state-ask': the project's state verifies for a path whose folder and
- * parent are both gone. accept-move re-stamps it here and moves the registry entry;
- * fresh sets the state aside unread under superseded/ and starts new.
+ * parent are both gone. accept-move re-signs the manifest and bootstrap record for this
+ * folder, re-stamps it here and moves the registry entry; a re-sign that fails throws
+ * STATE_MOVE_CARRY_FAILED before the stamp, so the question stays open. fresh sets the
+ * state aside unread under superseded/ and starts new.
  */
 export function settleState(coreDir, { root, harness = detectStateHarness(), decision } = {}) {
   const core = coreDir || defaultCoreDir();
@@ -202,10 +205,11 @@ export function settleState(coreDir, { root, harness = detectStateHarness(), dec
   const fence = !insideMigration() && projectMigrationFence({ root: r, harness });
   if (fence) return { root: r, status: 'held', reason: fence, changed: false };
   if (decision === 'accept-move') {
+    const resigned = rebindMovedControlFiles({ real: r, harness, oldPath: verdict.oldPath, coreDir: core });
     writeStamp({ root: r, harness, coreDir: core });
     const repointed = repointMovedState({ root: r, harness, coreDir: core, oldPath: verdict.oldPath });
     recordMove(core, verdict.oldPath, r);
-    return { root: r, status: 'moved', oldPath: verdict.oldPath, changed: true, repointed };
+    return { root: r, status: 'moved', oldPath: verdict.oldPath, changed: true, repointed, resigned };
   }
   if (decision === 'fresh') {
     const dir = join(r, STATE_DIRNAME, harness);

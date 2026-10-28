@@ -6,7 +6,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import {
   resolveProjectRoot, classifyRegistration, projectStateDir, ensureStateDir,
   writeStamp, classifyStamp, ensureInstallIdentity, stampHmac, assertHarnessName,
@@ -583,4 +583,109 @@ test('a malformed or missing stamp under an unfinished migration refuses the wri
       assert.deepEqual(snapshot(join(p, '_core')), before, `${shape}: marker and bytes kept`);
     } finally { s.cleanup(); }
   }
+});
+
+// ---------- MACs bound to a project root ----------
+
+const PS_MODULE = '../../plugins/core/skills/core/scripts/project-state.mjs';
+
+test('a root-bound MAC verifies only for the root it names; the path-free form reads as legacy', async () => {
+  const ps = await import(PS_MODULE);
+  const s = sandbox();
+  try {
+    const harness = 'claude-code';
+    const name = 'workspace.json';
+    const body = '{"project_id":"abc"}\n';
+    const a = mk(s.base, 'Projects', 'A');
+    const b = mk(s.base, 'Projects', 'B');
+    register(s.coreDir, [a, b]);
+    for (const p of [a, b]) writeStamp({ root: p, harness, coreDir: s.coreDir });
+    const { secret } = ensureInstallIdentity({ coreDir: s.coreDir });
+    const free = ps.contentMac(secret, name, body);
+    assert.notEqual(ps.contentMac(secret, name, body, a), free, 'the bound and path-free forms differ');
+    assert.notEqual(ps.contentMac(secret, name, body, a), ps.contentMac(secret, name, body, b), 'two roots give two MACs');
+
+    const dirA = join(a, '_core', harness);
+    const dirB = join(b, '_core', harness);
+    ps.writeSignedFile({ dir: dirA, name, body, coreDir: s.coreDir, root: a });
+    assert.equal(readFileSync(join(dirA, `${name}.mac`), 'utf8').trim(), ps.contentMac(secret, name, body, a), 'the writer signs the bound form');
+    assert.deepEqual(ps.readRootBoundFile({ root: a, harness, name, coreDir: s.coreDir }), { text: body, form: 'bound' });
+    assert.deepEqual(ps.readRootBoundFileAt({ dir: dirA, name, root: a, coreDir: s.coreDir }), { text: body, form: 'bound' });
+    assert.equal(ps.readSignedFile({ root: a, harness, name, coreDir: s.coreDir }), null, 'the path-free reader does not accept the bound form');
+
+    // the same pair copied into B verifies in no form there
+    for (const f of [name, `${name}.mac`]) writeFileSync(join(dirB, f), readFileSync(join(dirA, f)));
+    assert.equal(ps.readRootBoundFile({ root: b, harness, name, coreDir: s.coreDir }), null, 'a copy bound to A does not verify in B');
+    assert.equal(ps.readRootBoundFileAt({ dir: dirB, name, root: b, coreDir: s.coreDir }), null);
+
+    // the path-free form verifies anywhere, and reads as legacy
+    ps.writeSignedFile({ dir: dirB, name, body, coreDir: s.coreDir });
+    assert.deepEqual(ps.readRootBoundFile({ root: b, harness, name, coreDir: s.coreDir }), { text: body, form: 'legacy' });
+    assert.deepEqual(ps.readRootBoundFileAt({ dir: dirB, name, root: b, coreDir: s.coreDir }), { text: body, form: 'legacy' });
+    assert.equal(ps.readSignedFile({ root: b, harness, name, coreDir: s.coreDir }), body, 'the path-free reader keeps its string result');
+  } finally { s.cleanup(); }
+});
+
+test('while the stamp says moved, a file bound to the stamp\'s old path verifies before any write', async () => {
+  const ps = await import(PS_MODULE);
+  const s = sandbox();
+  try {
+    const harness = 'claude-code';
+    const name = 'workspace.json';
+    const body = '{"project_id":"abc"}\n';
+    const p = mk(s.base, 'Projects', 'P');
+    register(s.coreDir, [p]);
+    writeStamp({ root: p, harness, coreDir: s.coreDir });
+    const { secret } = ensureInstallIdentity({ coreDir: s.coreDir });
+    const dir = join(p, '_core', harness);
+    writeFileSync(join(dir, name), body);
+    writeFileSync(join(dir, `${name}.mac`), ps.contentMac(secret, name, body, p) + '\n');
+
+    const moved = join(s.base, 'Projects', 'P-moved');
+    renameSync(p, moved);
+    register(s.coreDir, [moved]);
+    const movedDir = join(moved, '_core', harness);
+    const before = snapshot(movedDir);
+
+    const answer = ps.stateDir({ root: moved, harness, coreDir: s.coreDir });
+    assert.equal(answer.status, 'moved');
+    assert.equal(answer.oldPath, p, 'the read-only moved answer names the old path');
+    assert.deepEqual(ps.readRootBoundFile({ root: moved, harness, name, coreDir: s.coreDir }), { text: body, form: 'old-root' });
+    assert.deepEqual(ps.readRootBoundFileAt({ dir: movedDir, name, root: moved, oldPath: p, coreDir: s.coreDir }), { text: body, form: 'old-root' });
+    assert.equal(ps.readRootBoundFileAt({ dir: movedDir, name, root: moved, coreDir: s.coreDir }), null, 'without the old path the pair verifies in no form');
+    assert.deepEqual(snapshot(movedDir), before, 'nothing was written');
+    assert.equal(classifyStamp({ root: moved, harness, coreDir: s.coreDir }).status, 'moved');
+  } finally { s.cleanup(); }
+});
+
+test('a case-only rename re-signs a file bound to the old spelling', async (t) => {
+  const { touchProject } = await import('../../plugins/core/skills/core/scripts/index-registry.mjs');
+  const { updateManifest } = await import(PS_MODULE);
+  const s = sandbox();
+  try {
+    const parent = mk(s.base, 'Projects');
+    if (!caseInsensitiveAt(parent)) return t.skip('case-sensitive filesystem: a case-only rename is a rename to a different name');
+    const harness = 'claude-code';
+    const name = 'workspace.json';
+    const p = mk(parent, 'Proj');
+    register(s.coreDir, [p]);
+    updateManifest({ root: p, harness, coreDir: s.coreDir, fields: { agent_name: 'Plover' } });
+    const { secret } = ensureInstallIdentity({ coreDir: s.coreDir });
+    // HMAC-SHA256 over [name, root, base64(bytes)], computed here, independent of the signer
+    const bound = (bytes, root) => createHmac('sha256', secret).update(JSON.stringify([name, root, Buffer.from(bytes).toString('base64')])).digest('hex');
+    const file = join(p, '_core', harness, name);
+    const body = readFileSync(file);
+    writeFileSync(`${file}.mac`, bound(body, p) + '\n');
+
+    const renamed = join(parent, 'proj');
+    renameSync(p, renamed);
+    assert.equal(realpathSync.native(p), renamed, 'precondition: the old spelling resolves to the renamed folder');
+    const touched = touchProject(s.coreDir, { root: renamed, harness });
+    const ev = touched.events.find((e) => e.kind === 'state-moved');
+    assert.ok(ev, 'the rename is a move');
+    const now = join(renamed, '_core', harness, name);
+    assert.deepEqual(readFileSync(now), body, 'the body is unchanged');
+    assert.equal(readFileSync(`${now}.mac`, 'utf8').trim(), bound(body, renamed), 'the MAC names the new spelling');
+    assert.equal(ev.resigned.find((x) => x.name === name)?.status, 're-signed', 'the file bound to the old spelling is reported re-signed');
+  } finally { s.cleanup(); }
 });

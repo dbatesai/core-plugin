@@ -501,7 +501,10 @@ function setAside(harnessDir, label) {
  * or copied state is set aside unread under superseded/ and replaced; another
  * install's state and an unresolved move/copy ('ask') refuse new payload writes;
  * existing ~/.core/local/ history stays available to readers;
- * a moved project is re-stamped at its new path.
+ * a moved project's manifest and bootstrap record are re-signed for its new path, then it is
+ * re-stamped there. A re-sign or stamp write that fails throws STATE_MOVE_CARRY_FAILED and
+ * leaves the stamp naming the old path, so the next write tries the move again. A read of a
+ * moved project returns the stamp's old path as `oldPath`.
  *
  * Refused containment (a symlinked or escaping _core) throws on write and reads as null.
  * Optional readDirectoryGuard checks a selected state directory before child probes;
@@ -568,10 +571,15 @@ export function stateDir({ root, harness, kind = 'durable', coreDir = defaultCor
         const held = local(reason);
         return held && { ...held, status: reason };
       }
-      if (!forWrite) return { dir: target.dir, location: 'project', status: 'moved', trusted: true };
-      writeStamp({ root: real, harness, coreDir });
+      if (!forWrite) return { dir: target.dir, location: 'project', status: 'moved', trusted: true, oldPath: verdict.oldPath };
+      const resigned = rebindMovedControlFiles({ real, harness, oldPath: verdict.oldPath, coreDir });
+      try { writeStamp({ root: real, harness, coreDir }); }
+      catch (e) {
+        // A stamp that landed before the throw is the commit; one that did not leaves the move to be tried again.
+        if (classifyStamp({ root: real, harness, coreDir }).status !== 'verified') throw moveCarryFailed('stamp', real, e);
+      }
       const repointed = repointMovedState({ root: real, harness, coreDir, oldPath: verdict.oldPath });
-      note({ kind: 'state-moved', oldPath: verdict.oldPath, repointed });
+      note({ kind: 'state-moved', oldPath: verdict.oldPath, repointed, resigned });
       return { dir: target.dir, location: 'project', status: 'moved', trusted: true, oldPath: verdict.oldPath };
     }
     case 'planted':
@@ -607,8 +615,14 @@ export function stateDir({ root, harness, kind = 'durable', coreDir = defaultCor
 
 const MAC_SUFFIX = '.mac';
 
-export function contentMac(secret, rel, bytes) {
-  return createHmac('sha256', secret).update(JSON.stringify([rel, Buffer.from(bytes).toString('base64')])).digest('hex');
+/**
+ * The MAC of a signed file. With `root`, the project folder is signed too, so the pair verifies
+ * only for that folder; without it, the path-free form verifies wherever the pair is copied. The
+ * two forms sign arrays of different lengths, so one can never pass as the other.
+ */
+export function contentMac(secret, rel, bytes, root) {
+  const b64 = Buffer.from(bytes).toString('base64');
+  return createHmac('sha256', secret).update(JSON.stringify(root == null ? [rel, b64] : [rel, root, b64])).digest('hex');
 }
 
 /** Names under _core/<harness>/ that git tracks at `root`; empty outside a repo or without git. */
@@ -668,30 +682,26 @@ export function trackedProjectFiles(root, prefix) {
   }
 }
 
-/** Write `name` in the state dir with its MAC sidecar. Callers hold the file's lock. */
-export function writeSignedFile({ dir, name, body, coreDir = defaultCoreDir(), mode }) {
+/**
+ * Write `name` in the state dir with its MAC sidecar. Callers hold the file's lock. With `root`,
+ * the MAC binds the file to that project folder (canonical spelling); without it, the MAC is path-free.
+ */
+export function writeSignedFile({ dir, name, body, coreDir = defaultCoreDir(), mode, root }) {
   const { secret } = ensureInstallIdentity({ coreDir });
   const file = join(dir, name);
   atomicWriteFileSync(file, body);
   if (mode) { try { chmodSync(file, mode); } catch { /* Windows: mode is advisory */ } }
-  atomicWriteFileSync(`${file}${MAC_SUFFIX}`, contentMac(secret, name, body) + '\n');
+  atomicWriteFileSync(`${file}${MAC_SUFFIX}`, contentMac(secret, name, body, root == null ? undefined : canonical(root)) + '\n');
   return file;
 }
 
 /**
- * The verified bytes of `name` in the state for (root, harness), as a string, or null
- * when the state is absent or untrusted, git tracks the file, or its MAC doesn't match.
- * A writer sits between the file and its sidecar for a moment, so one re-read is taken
- * before calling a mismatch.
+ * Read `file` and its MAC sidecar and return { bytes, form } for the first candidate form whose MAC
+ * matches, or null. `formsFor(bytes)` lists [form, mac] candidates in order. A writer sits between
+ * the file and its sidecar for a moment, so one re-read is taken before calling a mismatch. A read
+ * error other than a missing file is thrown when `throwReadErrors` is set; otherwise it reads as absent.
  */
-export function readSignedFile({ root, harness, name, coreDir = defaultCoreDir(), throwReadErrors = false }) {
-  const s = stateDir({ root, harness, kind: 'durable', coreDir });
-  if (!s) return null;
-  if (s.location === 'project' && trackedStateFiles(canonical(root), harness).has(name)) return null;
-  const identity = readInstallIdentity({ coreDir });
-  if (!identity) return null;   // nothing here was signed by an install that doesn't exist
-  const { secret } = identity;
-  const file = join(s.dir, name);
+function readMacPair(file, formsFor, { throwReadErrors = false } = {}) {
   for (let attempt = 0; attempt < 2; attempt++) {
     let bytes, mac;
     try {
@@ -701,36 +711,136 @@ export function readSignedFile({ root, harness, name, coreDir = defaultCoreDir()
       if (throwReadErrors && e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e;
       return null;
     }
-    const want = Buffer.from(contentMac(secret, name, bytes), 'hex');
     const got = /^[0-9a-f]{64}$/.test(mac) ? Buffer.from(mac, 'hex') : null;
-    if (got && timingSafeEqual(want, got)) return bytes.toString('utf8');
+    if (got) {
+      for (const [form, want] of formsFor(bytes)) if (timingSafeEqual(Buffer.from(want, 'hex'), got)) return { bytes, form };
+    }
     if (attempt === 0) sleepMs(25);
   }
   return null;
 }
 
+const pathFreeForm = (secret, name) => (bytes) => [['path-free', contentMac(secret, name, bytes)]];
+
+/**
+ * The candidate forms of a root-bound file: `bound` (signed for canonical(root)), then `old-root`
+ * (signed for `oldPath` exactly as the stamp wrote it, never re-resolved: after a rename by letter
+ * case the old spelling resolves to the new folder), then `legacy` (path-free).
+ */
+const rootBoundForms = (secret, name, root, oldPath) => {
+  const real = canonical(root);
+  return (bytes) => [
+    ['bound', contentMac(secret, name, bytes, real)],
+    ...(typeof oldPath === 'string' && oldPath !== real ? [['old-root', contentMac(secret, name, bytes, oldPath)]] : []),
+    ['legacy', contentMac(secret, name, bytes)],
+  ];
+};
+
+/**
+ * The verified bytes of `name` in the state for (root, harness), as a string, or null
+ * when the state is absent or untrusted, git tracks the file, or its path-free MAC doesn't match.
+ */
+export function readSignedFile({ root, harness, name, coreDir = defaultCoreDir(), throwReadErrors = false }) {
+  const s = stateDir({ root, harness, kind: 'durable', coreDir });
+  if (!s) return null;
+  if (s.location === 'project' && trackedStateFiles(canonical(root), harness).has(name)) return null;
+  const identity = readInstallIdentity({ coreDir });
+  if (!identity) return null;   // nothing here was signed by an install that doesn't exist
+  const hit = readMacPair(join(s.dir, name), pathFreeForm(identity.secret, name), { throwReadErrors });
+  return hit && hit.bytes.toString('utf8');
+}
+
 /**
  * The verified bytes of `name` in `dir` (any directory of this install's state, such as the
- * metrics folder), or null when the file or its MAC sidecar is missing or the MAC does not
- * match this install's secret. A file written by anything but writeSignedFile reads as absent.
+ * metrics folder), or null when the file or its MAC sidecar is missing or the path-free MAC does
+ * not match this install's secret. A file written by anything but writeSignedFile reads as absent.
  */
 export function readSignedFileAt({ dir, name, coreDir = defaultCoreDir() }) {
   const identity = readInstallIdentity({ coreDir });
   if (!identity) return null;   // nothing here was signed by an install that doesn't exist
-  const { secret } = identity;
-  const file = join(dir, name);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let bytes, mac;
+  const hit = readMacPair(join(dir, name), pathFreeForm(identity.secret, name));
+  return hit && hit.bytes.toString('utf8');
+}
+
+/**
+ * A root-bound file in the state for (root, harness), read through the same routing, tracked-file
+ * and re-read rules as readSignedFile, as { text, form } or null. `form` is `bound` (signed for this
+ * root), `old-root` (signed for the stamp's old path, only while the state reads as moved) or
+ * `legacy` (path-free).
+ */
+export function readRootBoundFile({ root, harness, name, coreDir = defaultCoreDir(), throwReadErrors = false }) {
+  const s = stateDir({ root, harness, kind: 'durable', coreDir });
+  if (!s) return null;
+  if (s.location === 'project' && trackedStateFiles(canonical(root), harness).has(name)) return null;
+  const identity = readInstallIdentity({ coreDir });
+  if (!identity) return null;
+  const oldPath = s.status === 'moved' ? s.oldPath : undefined;
+  const hit = readMacPair(join(s.dir, name), rootBoundForms(identity.secret, name, root, oldPath), { throwReadErrors });
+  return hit && { text: hit.bytes.toString('utf8'), form: hit.form };
+}
+
+/**
+ * A root-bound file read in `dir` directly, without routing, as { text, form } or null. The forms are
+ * readRootBoundFile's; `old-root` is checked only when `oldPath` is given.
+ */
+export function readRootBoundFileAt({ dir, name, root, oldPath, coreDir = defaultCoreDir() }) {
+  const identity = readInstallIdentity({ coreDir });
+  if (!identity) return null;
+  const hit = readMacPair(join(dir, name), rootBoundForms(identity.secret, name, root, oldPath));
+  return hit && { text: hit.bytes.toString('utf8'), form: hit.form };
+}
+
+const MOVE_CARRY_FILES = ['workspace.json', 'last-bootstrap.json'];
+
+function moveCarryFailed(file, real, cause) {
+  return Object.assign(new Error(`the move to ${real} could not carry ${file}: ${cause?.code || cause?.message || cause}`), { code: 'STATE_MOVE_CARRY_FAILED', file, cause });
+}
+
+/**
+ * Re-sign a moved project's manifest and bootstrap record for its new root, before the stamp is
+ * rewritten. Each file is looked at first without its lock: one that is absent, path-free, already
+ * signed for `real`, or signed for no root this move knows is left as it is and its lock is not
+ * taken. A file signed for `oldPath` (the stamp's path exactly as written) gets a new MAC under the
+ * file's own lock, which the manifest and bootstrap writers take too; the body is never rewritten.
+ * The pair is then read back for `real` in the project folder itself, never through routing.
+ *
+ * Throws STATE_MOVE_CARRY_FAILED naming the file when it cannot be read, written or read back, so
+ * the caller leaves the stamp as it is and the move is tried again. A lock that cannot be released
+ * after a write that reads back is reported as `lock: release-failed: <lock>`.
+ * @returns {{name: string, status: 're-signed'|'already-current'|'legacy'|'absent'|'unverified', lock?: string}[]}
+ */
+export function rebindMovedControlFiles({ real, harness, oldPath, coreDir = defaultCoreDir() }) {
+  const dir = join(real, STATE_DIRNAME, assertHarnessName(harness));
+  const identity = readInstallIdentity({ coreDir });
+  const out = [];
+  for (const name of MOVE_CARRY_FILES) {
+    const file = join(dir, name);
+    const look = () => (identity ? readMacPair(file, rootBoundForms(identity.secret, name, real, oldPath), { throwReadErrors: true }) : null);
+    const statusOf = (hit) => (hit ? (hit.form === 'bound' ? 'already-current' : hit.form) : (existsSync(file) ? 'unverified' : 'absent'));
+    const readsBack = (bytes) => readRootBoundFileAt({ dir, name, root: real, coreDir })?.text === bytes.toString('utf8');
+    let hit;
+    try { hit = look(); } catch (e) { throw moveCarryFailed(name, real, e); }
+    if (hit?.form !== 'old-root') { out.push({ name, status: statusOf(hit) }); continue; }
+    let signed = null;
     try {
-      bytes = readFileSync(file);
-      mac = readFileSync(`${file}${MAC_SUFFIX}`, 'utf8').trim();
-    } catch { return null; }
-    const want = Buffer.from(contentMac(secret, name, bytes), 'hex');
-    const got = /^[0-9a-f]{64}$/.test(mac) ? Buffer.from(mac, 'hex') : null;
-    if (got && timingSafeEqual(want, got)) return bytes.toString('utf8');
-    if (attempt === 0) sleepMs(25);
+      out.push(withFileLock(`${file}.lock`, () => {
+        const now = look();
+        if (now?.form !== 'old-root') return { name, status: statusOf(now) };
+        atomicWriteFileSync(`${file}${MAC_SUFFIX}`, contentMac(identity.secret, name, now.bytes, real) + '\n');
+        signed = now.bytes;
+        if (!readsBack(signed)) throw Object.assign(new Error(`${name} did not read back signed for ${real}`), { code: 'MAC_READBACK' });
+        return { name, status: 're-signed' };
+      }));
+    } catch (e) {
+      // The re-sign returned; only its lock's release failed. It stands if the pair reads back.
+      if (e?.code === 'LOCK_RELEASE_FAILED' && e.operationResult && (signed === null || readsBack(signed))) {
+        out.push({ ...e.operationResult, lock: `release-failed: ${e.lockPath}` });
+        continue;
+      }
+      throw moveCarryFailed(name, real, e);
+    }
   }
-  return null;
+  return out;
 }
 
 /**
