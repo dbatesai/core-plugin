@@ -1379,6 +1379,41 @@ test('the first write after a move runs its steps in order: registry row, move-v
   } finally { s.cleanup(); }
 });
 
+test('accept-move runs its steps in order: move-via, re-sign, carry, registry row, stamp', () => {
+  const s = sandbox();
+  try {
+    const { p } = seededBound(s, 'Drive', 'Projects', 'P');
+    const here = join(s.base, 'P');
+    renameSync(p, here);
+    rmSync(join(s.base, 'Drive'), { recursive: true, force: true });
+    registerProject(s.coreDir, here);
+    assert.equal(classifyStamp({ root: here, harness: H, coreDir: s.coreDir }).status, 'ask', 'precondition: the question is asked');
+    const dir = join(here, '_core', H);
+    const steps = new Map([
+      [join(s.coreDir, 'projects.json'), 'registry'],
+      [join(dir, VIA), 'move-via'],
+      [join(dir, `${WS}.mac`), 're-sign'],
+      [join(dir, `${BOOT}.mac`), 're-sign'],
+      [projectCachePath(here), 'carry'],
+      [join(dir, 'metrics', 'storage-path.txt'), 'carry'],
+      [join(dir, 'stamp'), 'stamp'],
+    ]);
+    const seen = [];
+    const out = withRename((rename, from, to, ...rest) => {
+      const landed = rename(from, to, ...rest);
+      if (steps.has(String(to))) seen.push(String(to));
+      return landed;
+    }, () => settleState(s.coreDir, { root: here, harness: H, decision: 'accept-move' }));
+    assert.equal(out.status, 'moved', JSON.stringify(out));
+    assert.equal(out.registry.status, 'repointed', 'fixture: the registry row was moved');
+    assert.equal(out.repointed.cache.status, 'repointed', 'fixture: the file baseline was carried');
+    assert.ok(out.repointed.pins.some((x) => x.status === 'repointed'), 'fixture: the metrics pin was carried');
+    for (const path of steps.keys()) assert.ok(seen.includes(path), `the write to ${path} was seen`);
+    const order = seen.map((path) => steps.get(path)).filter((step, i, all) => step !== all[i - 1]);
+    assert.deepEqual(order, ['move-via', 're-sign', 'carry', 'registry', 'stamp'], `every write of one step lands before the next step's first write: ${JSON.stringify(seen)}`);
+  } finally { s.cleanup(); }
+});
+
 // ---------- known gap: the bootstrap record's writer reports no move ----------
 
 test('known gap: a bootstrap record written at a moved folder finishes the move and reports no move event to an event hook', () => {
