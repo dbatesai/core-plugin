@@ -6,8 +6,9 @@ import { syncBuiltinESMExports } from 'node:module';
 import { createHmac, randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { registerProject, touchProject, settleState, recordBootstrap, readProjects, main as registryMain } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
-import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp, readManifest, rebindMovedControlFiles, writeSignedFile, readSignedFileAt, sortMoveSteps } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { writePinSigned, readPinSigned, updateManifest, writeBootstrap, readInstallIdentity, classifyStamp, readManifest, rebindMovedControlFiles, writeSignedFile, readSignedFileAt, sortMoveSteps, stateDir } from '../../plugins/core/skills/core/scripts/project-state.mjs';
 import { withFileLock, acquireFileLock, releaseFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
 import { checkMetricsDisclosure } from '../../plugins/core/skills/core/scripts/metrics-disclosure.mjs';
 import { stampFile, hashText, readProjectCache, projectCachePath } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
@@ -858,6 +859,124 @@ test('cleanup leaves a record another attempt appended after this one took its s
     assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified');
     assert.deepEqual(readVia(m.dir), other, 'the newer record is left for the attempt that wrote it');
   } finally { s.cleanup(); }
+});
+
+// ---------- a move-via record the readers skip is skipped by the carry and the consume too ----------
+
+const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+const git = (cwd, ...args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: gitEnv });
+
+/**
+ * In project `root` (state folder `dir`), write a move-via record whose `from` is `from` and whose
+ * roots name a folder B, sign the manifest for B, and make `root` a git repository that tracks the
+ * record when `tracked` is set. `rec` replaces the record, for a damaged one. Returns B.
+ */
+function viaThroughB(s, root, dir, from, { tracked = false, rec } = {}) {
+  const b = s.mk('Projects', 'B');
+  writeVia(dir, rec ? rec(viaRecord(s.coreDir, from, [b])) : viaRecord(s.coreDir, from, [b]));
+  bindTo(s.coreDir, dir, WS, b);
+  assert.equal(git(root, 'init', '-q').status, 0, 'fixture: git init');
+  if (tracked) {
+    assert.equal(git(root, 'add', '-f', `_core/${H}/${VIA}`).status, 0, 'fixture: git add');
+    assert.equal(git(root, 'ls-files', '--', `_core/${H}/${VIA}`).stdout.trim(), `_core/${H}/${VIA}`, 'fixture: git tracks the record');
+  }
+  return b;
+}
+
+const badMac = (rec) => ({ ...rec, mac: rec.mac.replace(/^./, (c) => (c === '0' ? '1' : '0')) });
+
+/** The first write at a moved project, with its events. */
+function movedWrite(s, m) {
+  const events = [];
+  stateDir({ root: m.now, harness: H, coreDir: s.coreDir, forWrite: true, onEvent: (e) => events.push(e) });
+  const ev = events.find((e) => e.kind === 'state-moved');
+  assert.ok(ev, 'the move completes');
+  return ev;
+}
+
+test('a move-via record git tracks adds no root to a move: the carry writes a record of its own and reports the one it skipped', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const b = viaThroughB(s, m.now, m.dir, m.p, { tracked: true });
+    assert.equal(readManifest({ root: m.now, harness: H, coreDir: s.coreDir }), null, 'the readers skip the tracked record');
+    const ev = movedWrite(s, m);
+    assert.deepEqual(ev.resigned.find((r) => r.name === WS), { name: WS, status: 'unverified' }, 'the record\'s root B is not merged into the carry');
+    assert.deepEqual(ev.moveVia, { skipped: 'tracked' });
+    const { body, mac } = pair(m.now, WS);
+    assert.equal(mac, boundMac(s.coreDir, WS, body, b), 'the manifest is still signed for B');
+    assert.equal(readManifest({ root: m.now, harness: H, coreDir: s.coreDir }), null, 'after the move, the manifest signed for B does not verify');
+  } finally { s.cleanup(); }
+});
+
+test('a move-via record git tracks at a verified project is not consumed: no file is re-signed from its roots, and it is left and reported', () => {
+  const s = sandbox();
+  try {
+    const { p } = seededBound(s, 'Projects', 'A');
+    const dir = join(p, '_core', H);
+    const b = viaThroughB(s, p, dir, p, { tracked: true });
+    const before = readFileSync(join(dir, VIA));
+    const out = stateDir({ root: p, harness: H, coreDir: s.coreDir, forWrite: true });
+    assert.equal(out.status, 'verified');
+    const { body, mac } = pair(p, WS);
+    assert.equal(mac, boundMac(s.coreDir, WS, body, b), 'the manifest is not re-signed from B');
+    assert.deepEqual(readFileSync(join(dir, VIA)), before, 'the record is left as found');
+    assert.deepEqual(out.moveVia, { skipped: 'tracked' });
+    assert.equal(readManifest({ root: p, harness: H, coreDir: s.coreDir }), null, 'the manifest signed for B does not verify');
+  } finally { s.cleanup(); }
+});
+
+test('control: an untracked move-via record in a git repository is merged by the carry and consumed at a verified project', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    viaThroughB(s, m.now, m.dir, m.p);
+    assert.ok(readManifest({ root: m.now, harness: H, coreDir: s.coreDir }), 'moved: the reader honors the record');
+    const ev = movedWrite(s, m);
+    assert.deepEqual(ev.resigned.find((r) => r.name === WS), { name: WS, status: 're-signed' });
+    assert.equal('moveVia' in ev, false, 'nothing is reported skipped');
+    const { body, mac } = pair(m.now, WS);
+    assert.equal(mac, boundMac(s.coreDir, WS, body, m.now), 'the manifest is signed for the new root');
+  } finally { s.cleanup(); }
+  const t = sandbox();
+  try {
+    const { p } = seededBound(t, 'Projects', 'A');
+    const dir = join(p, '_core', H);
+    viaThroughB(t, p, dir, p);
+    assert.ok(readManifest({ root: p, harness: H, coreDir: t.coreDir }), 'verified: the reader honors the record');
+    const out = stateDir({ root: p, harness: H, coreDir: t.coreDir, forWrite: true });
+    assert.equal('moveVia' in out, false, 'nothing is reported skipped');
+    const { body, mac } = pair(p, WS);
+    assert.equal(mac, boundMac(t.coreDir, WS, body, p), 'the manifest is re-signed for this folder');
+    assert.equal(existsSync(join(dir, VIA)), false, 'the record is retired');
+  } finally { t.cleanup(); }
+});
+
+test('control: a move-via record with a wrong MAC is skipped by the readers, the carry and the consume', () => {
+  const s = sandbox();
+  try {
+    const m = movedBound(s);
+    const b = viaThroughB(s, m.now, m.dir, m.p, { rec: badMac });
+    assert.equal(readManifest({ root: m.now, harness: H, coreDir: s.coreDir }), null, 'moved: the reader skips the record');
+    const ev = movedWrite(s, m);
+    assert.deepEqual(ev.resigned.find((r) => r.name === WS), { name: WS, status: 'unverified' });
+    assert.deepEqual(ev.moveVia, { skipped: 'unverified' });
+    const { body, mac } = pair(m.now, WS);
+    assert.equal(mac, boundMac(s.coreDir, WS, body, b), 'the manifest is still signed for B');
+  } finally { s.cleanup(); }
+  const t = sandbox();
+  try {
+    const { p } = seededBound(t, 'Projects', 'A');
+    const dir = join(p, '_core', H);
+    const b = viaThroughB(t, p, dir, p, { rec: badMac });
+    assert.equal(readManifest({ root: p, harness: H, coreDir: t.coreDir }), null, 'verified: the reader skips the record');
+    const before = readFileSync(join(dir, VIA));
+    const out = stateDir({ root: p, harness: H, coreDir: t.coreDir, forWrite: true });
+    assert.deepEqual(out.moveVia, { skipped: 'unverified' });
+    const { body, mac } = pair(p, WS);
+    assert.equal(mac, boundMac(t.coreDir, WS, body, b), 'the manifest is not re-signed from B');
+    assert.deepEqual(readFileSync(join(dir, VIA)), before, 'the record is left as found');
+  } finally { t.cleanup(); }
 });
 
 // ---------- sorting a move's steps ----------

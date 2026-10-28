@@ -211,11 +211,11 @@ export function settleState(coreDir, { root, harness = detectStateHarness(), dec
   const fence = !insideMigration() && projectMigrationFence({ root: r, harness });
   if (fence) return { root: r, status: 'held', reason: fence, changed: false };
   if (decision === 'accept-move') {
-    const { resigned, gen, dir } = carryMovedControlFiles({ real: r, harness, oldPath: verdict.oldPath, coreDir: core });
+    const { resigned, gen, dir, moveVia } = carryMovedControlFiles({ real: r, harness, oldPath: verdict.oldPath, coreDir: core });
     const repointed = repointMovedState({ root: r, harness, coreDir: core, oldPath: verdict.oldPath, accepted: true });
     const registry = sortMoveSteps(repointed).retry.length ? undefined : moveRegistryRow(core, verdict.oldPath, r, { always: true });
     const { permanent, retry } = sortMoveSteps({ ...repointed, registry });
-    const out = { root: r, oldPath: verdict.oldPath, repointed, resigned, ...(registry ? { registry } : {}) };
+    const out = { root: r, oldPath: verdict.oldPath, repointed, resigned, ...(registry ? { registry } : {}), ...(moveVia ? { moveVia } : {}) };
     if (retry.length) return { ...out, status: 'move-held', changed: false, retry, reason: retry.map((x) => `${x.step}: ${x.reason || x.status}`).join('; ') };
     writeStamp({ root: r, harness, coreDir: core });
     retireMoveVia({ dir, gen });
