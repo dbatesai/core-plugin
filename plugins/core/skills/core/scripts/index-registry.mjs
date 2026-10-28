@@ -28,9 +28,10 @@
  *   node index-registry.mjs list                                      [--core-dir <dir>]
  *   node index-registry.mjs touch [--root <dir>] [--when <ISO>]       [--core-dir <dir>]
  *        also prints one line per state event: state-created, state-unverified (set aside
- *        unread), state-copied, state-moved (registry updated), state-move-incomplete (the
- *        next write retries the move), state-foreign (another install's state; no new local
- *        fallback payload), state-ask
+ *        unread), state-copied, state-moved (registry updated; a `permanent:` line names the
+ *        steps it left behind), state-move-incomplete (`waiting on:` the steps the next write
+ *        retries). Another install's state, or a state waiting on the move question, refuses
+ *        with `not stored: foreign-install` or `not stored: ask` and exit 1
  *   node index-registry.mjs state --accept-move|--fresh [--root <dir>] [--core-dir <dir>]
  *        exits 6 when accept-move is held on a step that can be retried (status move-held)
  *   node index-registry.mjs manifest [--root <dir>] [--set-json '<json>'] [--core-dir <dir>]
@@ -177,18 +178,35 @@ function rootOrThrow(root, coreDir) {
 /**
  * Stamp the project's last-active time (full overwrite of a single-owner file) and
  * report what the stamp rules did to the project's state on the way: set aside,
- * moved or a move still incomplete (stateDir moves the registry row), another install's,
- * or waiting on a question.
+ * moved, or a move still incomplete (stateDir moves the registry row). Another install's state,
+ * or one waiting on the move question, throws STATE_NO_PROJECT_PLACE and nothing is written.
  */
 export function touchProject(coreDir, { root, harness = detectStateHarness(), when = new Date().toISOString() } = {}) {
   const core = coreDir || defaultCoreDir();
   const r = rootOrThrow(root, core);
   const events = [];
   const s = stateDir({ root: r, harness, kind: 'durable', coreDir: core, forWrite: true, onEvent: (e) => events.push(e) });
-  if (s.status === 'foreign-install') events.push({ kind: 'state-foreign', dir: s.dir });
-  if (s.status === 'ask') events.push({ kind: 'state-ask', oldPath: classifyStamp({ root: r, harness, coreDir: core }).oldPath });
   atomicWriteFileSync(join(s.dir, 'last-active'), when + '\n');
   return { root: r, harness, last_active: when, events };
+}
+
+/** One move step as `<step> (<status>[: reason])`. */
+const moveStep = (x) => `${x.step} (${x.status}${x.reason ? `: ${x.reason}` : ''})`;
+
+/**
+ * The lines one state event prints: the kind with the set-aside folder or the old path, the steps
+ * an incomplete move waits on, one `permanent:` line naming the steps a finished move left behind,
+ * and each control file the move could not carry.
+ */
+export function stateEventLines(e) {
+  const detail = e.setAside ? ` set aside unread at ${e.setAside}` : e.oldPath ? ` (was ${e.oldPath})` : '';
+  const waiting = e.kind === 'state-move-incomplete' && e.retry?.length ? ` waiting on: ${e.retry.map(moveStep).join('; ')}` : '';
+  const lines = [`${e.kind}${detail}${waiting}`];
+  if (e.permanent?.length) lines.push(`  permanent: ${e.permanent.map(moveStep).join('; ')}`);
+  for (const row of e.resigned || []) {
+    if (row.status === 'unverified' || row.status === 'unreadable') lines.push(`  ${row.name} not carried: ${row.status}${row.code ? ` (${row.code})` : ''}`);
+  }
+  return lines;
 }
 
 /**
@@ -321,14 +339,7 @@ export function main(argv = process.argv.slice(2)) {
       case 'touch': {
         const r = touchProject(coreDir, { root: args.root, harness, when: args.when || undefined });
         process.stdout.write(`${r.root} last-active ${r.last_active}\n`);
-        for (const e of r.events) {
-          const detail = e.setAside ? ` set aside unread at ${e.setAside}` : e.oldPath ? ` (was ${e.oldPath})` : e.dir ? ` (this machine: ${e.dir})` : '';
-          process.stdout.write(`${e.kind}${detail}\n`);
-          // A control file the move could not carry is named, so the person knows it was not kept.
-          for (const row of e.resigned || []) {
-            if (row.status === 'unverified' || row.status === 'unreadable') process.stdout.write(`  ${row.name} not carried: ${row.status}${row.code ? ` (${row.code})` : ''}\n`);
-          }
-        }
+        for (const e of r.events) for (const line of stateEventLines(e)) process.stdout.write(`${line}\n`);
         return 0;
       }
       case 'state': {

@@ -235,6 +235,25 @@ test('applyMigration on a moved project defers the receipt and returns moved-inc
   } finally { s.cleanup(); }
 });
 
+test('the migrate CLI\'s JSON carries the move events: --apply on a moved project names the deferred receipt, and the drift check that finishes the move says state-moved', () => {
+  const s = sandbox();
+  try {
+    const m = migratedMoved(s);
+    const r = spawnSync(process.execPath, [MIGRATE, '--apply', '--root', m.now, '--harness', H, '--core-dir', s.coreDir], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const applied = JSON.parse(r.stdout);
+    assert.deepEqual(applied.events, [`state-move-incomplete (was ${m.old}) waiting on: receipt (deferred-in-migration)`]);
+
+    const drift = driftCheck(s, m.now);
+    assert.equal(drift.status, 0, drift.out);
+    assert.deepEqual(drift.json.events, [`state-moved (was ${m.old})`]);
+
+    const again = driftCheck(s, m.now);
+    assert.equal(again.status, 0, again.out);
+    assert.equal(again.json.events, undefined, 'a project with no move in progress carries no events');
+  } finally { s.cleanup(); }
+});
+
 test('--drift-check with the close lock held by another session leaves the move incomplete, reports receipt-unverified naming the old root and exits 3; the next touch finishes the move', () => {
   const s = sandbox();
   try {

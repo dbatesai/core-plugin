@@ -185,6 +185,49 @@ test('CLI: register, list, touch, last-active, manifest, bootstrap', () => {
   } finally { s.cleanup(); }
 });
 
+test('CLI touch names an incomplete move and the step it waits on, then the step a finished move left behind', () => {
+  const s = sandbox();
+  try {
+    const { p, moved } = movedProject(s, 'Old', 'New');
+    const held = withFileLock(join(dirname(projectCachePath(moved)), '.state-cache.lock'), () => run(s.coreDir, ['touch', '--root', moved]));
+    assert.equal(held.status, 0, held.stderr);
+    assert.deepEqual(held.stdout.trim().split('\n').slice(1), [`state-move-incomplete (was ${p}) waiting on: cache (held: LOCK_HELD)`]);
+    const done = run(s.coreDir, ['touch', '--root', moved]);
+    assert.equal(done.status, 0, done.stderr);
+    assert.deepEqual(done.stdout.trim().split('\n').slice(1), [`state-moved (was ${p})`], 'a move with nothing left behind prints no permanent line');
+
+    const q = s.mk('Projects', 'Damaged');
+    registerProject(s.coreDir, q);
+    updateManifest({ root: q, harness: H, coreDir: s.coreDir, fields: { agent_name: 'Finch' } });
+    writeFileSync(join(q, 'notes.md'), 'n\n');
+    assert.equal(stampFile(q, join(q, 'notes.md'), 'h-notes', 'seed-writer').stamped, true, 'fixture: baseline seeded');
+    writeFileSync(projectCachePath(q), '{ not json');
+    const there = join(s.base, 'Projects', 'Damaged2');
+    renameSync(q, there);
+    registerProject(s.coreDir, there);
+    const left = run(s.coreDir, ['touch', '--root', there]);
+    assert.equal(left.status, 0, left.stderr);
+    assert.deepEqual(left.stdout.trim().split('\n').slice(1), [`state-moved (was ${q})`, '  permanent: cache (held: cache-corrupt)']);
+  } finally { s.cleanup(); }
+});
+
+test('control: touch on a project waiting on the move question refuses with the text readiness keys on', () => {
+  const s = sandbox();
+  try {
+    const gone = s.mk('Drive', 'Projects', 'P');
+    registerProject(s.coreDir, gone);
+    updateManifest({ root: gone, harness: H, coreDir: s.coreDir, fields: { agent_name: 'Plover' } });
+    const here = join(s.base, 'P');
+    renameSync(gone, here);
+    rmSync(join(s.base, 'Drive'), { recursive: true, force: true });
+    registerProject(s.coreDir, here);
+    const r = run(s.coreDir, ['touch', '--root', here]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /not stored: ask/);
+    assert.equal(r.stdout, '');
+  } finally { s.cleanup(); }
+});
+
 // THE LOST-UPDATE PROOF: concurrent writers through the scripted entrypoint, every
 // registration survives. A freehand read-modify-write would lose all but the last.
 test('race: 6 concurrent CLI registrations all land; no lost update, no torn file', async () => {

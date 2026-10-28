@@ -2328,6 +2328,16 @@ test('the startup and process-memory instructions name all three nonzero outcome
   }
 });
 
+test('the startup instructions name each way a move can wait, and the move question\'s refusal', () => {
+  const skills = fileURLToPath(new URL('../../plugins/core/skills/', import.meta.url));
+  const startup = readFileSync(join(skills, 'core', 'protocols', 'startup.md'), 'utf8');
+  for (const token of ['state-move-incomplete', 'waiting on:', 'permanent:', 'STATE_MOVE_CARRY_FAILED', 'move_waiting', '`events`', 'move-held', 'not stored: ask']) {
+    assert.ok(startup.includes(token), `startup.md names ${token}`);
+  }
+  assert.ok(!startup.includes('`state-ask`'), 'no line tells readiness to handle a state-ask line touch never prints');
+  assert.doesNotMatch(startup, /(won't|will not|not) be retried/, 'a held move step is retried');
+});
+
 test('an older account manifest marking a damaged sibling migrated does not release the path', () => {
   const { s, p, table } = migrationFixture();
   try {
