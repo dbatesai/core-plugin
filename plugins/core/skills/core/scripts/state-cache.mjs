@@ -590,8 +590,8 @@ export function stampFiles(projectDir, entries, { now, lock } = {}) {
  * the files read as having no baseline. This renames the keys that sit under an old root to the
  * same relative place under `projectDir`. Each stamp's hash, time and writer are kept exactly:
  * nothing is re-baselined, so an edit made before or after the move is still detected. A key
- * already present at the new path is left alone. Only the caller that has verified a move may
- * call this; a copied folder never does.
+ * already present at the new path is left alone. Only the caller that has judged the folder a move
+ * may call this; that judgment can be wrong for a whole-folder copy whose original was deleted.
  *
  * @param {string} projectDir the project root now
  * @param {string[]} oldRoots spellings of the root before the move
