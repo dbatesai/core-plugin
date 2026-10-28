@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { registerProject, touchProject } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
 import { applyMigration, buildManifest } from '../../plugins/core/skills/core/scripts/migrate-workspace-state.mjs';
-import { readSignedFileAt, writePinSigned, readPinSigned, classifyStamp, stateDir, duringMigration, updateManifest, repointMovedState, stateLocations, readManifest } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { readSignedFileAt, writePinSigned, readPinSigned, classifyStamp, stateDir, duringMigration, updateManifest, repointMovedState, stateLocations, readManifest, readRootBoundFileAt } from '../../plugins/core/skills/core/scripts/project-state.mjs';
 import { stampFile, readProjectCache, projectCachePath } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
 import { acquireFileLock, releaseFileLock, withFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
 
@@ -595,3 +595,140 @@ for (const pin of [true, false]) {
     } finally { s.cleanup(); }
   });
 }
+
+// ---------- a manifest read that fails on the read-only path to an already-carried record ----------
+
+const WS = 'workspace.json';
+
+/**
+ * A migrated project moved, then written once with the cache lock held: the carry landed, the move-via
+ * record lists the new folder and the manifest is signed for it, and the stamp still names the old
+ * folder. The next moved pass reads the record and the manifest on its read-only path first.
+ * `oldManifestMac` is the manifest's MAC as signed for the old folder, and `viaGen` the record's generation.
+ */
+function carriedThenHeld(s) {
+  const m = migratedMoved(s);
+  const manifest = join(m.state, WS);
+  const via = join(m.state, 'move-via');
+  const oldManifestMac = readFileSync(`${manifest}.mac`);
+  assert.equal(readRootBoundFileAt({ dir: m.state, name: WS, root: m.now, oldPath: m.old, coreDir: s.coreDir })?.form, 'old-root', 'fixture: the manifest is signed for the old folder');
+  const cacheLock = join(dirname(projectCachePath(m.now)), '.state-cache.lock');
+  const touched = withFileLock(cacheLock, () => touchProject(s.coreDir, { root: m.now, harness: H, when: WHEN }));
+  assert.ok(touched.events.some((e) => e.kind === 'state-move-incomplete'), 'fixture: the move waits on the cache');
+  assert.deepEqual(readFileSync(m.stampPath), m.oldStamp, 'fixture: the stamp still names the old folder');
+  const rec = JSON.parse(readFileSync(via, 'utf8'));
+  assert.ok(rec.roots.includes(m.now), 'fixture: the record lists the new folder');
+  assert.equal(readRootBoundFileAt({ dir: m.state, name: WS, root: m.now, coreDir: s.coreDir })?.form, 'bound', 'fixture: the manifest is signed for the new folder');
+  return { ...m, manifest, via, viaGen: rec.gen, oldManifestMac };
+}
+
+/**
+ * One moved pass (a write through stateDir) with reads of the manifest failing with EIO wherever
+ * `failRead(site, reads)` says, and each MAC rename `dropMac` names lost. Returns the pass's outcome,
+ * its events, every manifest read with whether it was on the read-only path (`fastPath`) or in the
+ * re-sign (`resign`) and whether it failed, and how many times the move-via record was written.
+ */
+function movedPass(s, m, { failRead = () => false, dropMac = () => false } = {}) {
+  const read = fs.readFileSync;
+  const rename = fs.renameSync;
+  const reads = [];
+  let viaWrites = 0;
+  fs.readFileSync = (p, ...rest) => {
+    if (p === m.manifest) {
+      const stack = new Error('fault site').stack;
+      const site = { fastPath: stack.includes('carriedMoveVia'), resign: stack.includes('rebindMovedControlFiles') };
+      const failed = Boolean(failRead(site, reads));
+      reads.push({ ...site, failed });
+      if (failed) throw Object.assign(new Error('synthetic read failure'), { code: 'EIO' });
+    }
+    return read(p, ...rest);
+  };
+  fs.renameSync = (from, to, ...rest) => {
+    if (to === m.via) viaWrites++;
+    if (dropMac(to)) { fs.unlinkSync(from); return undefined; }   // the write is lost: the old MAC stays beside the body
+    return rename(from, to, ...rest);
+  };
+  syncBuiltinESMExports();
+  const events = [];
+  let outcome;
+  try { outcome = { returned: stateDir({ root: m.now, harness: H, coreDir: s.coreDir, forWrite: true, onEvent: (e) => events.push(e) }) }; }
+  catch (e) { outcome = { threw: e }; }
+  finally { fs.readFileSync = read; fs.renameSync = rename; syncBuiltinESMExports(); }
+  return { outcome, events, reads, viaWrites };
+}
+
+const viaGen = (m) => (existsSync(m.via) ? JSON.parse(readFileSync(m.via, 'utf8')).gen : null);
+
+test('a manifest read that fails once on the read-only path falls back to the locked path, and the pass ends as a healthy one does with the manifest verifying for the new folder', () => {
+  const healthy = (() => {
+    const s = sandbox();
+    try {
+      const m = carriedThenHeld(s);
+      const pass = movedPass(s, m);
+      assert.equal(pass.viaWrites, 0, 'healthy: the record is used as found, not appended to');
+      return { status: pass.outcome.returned?.status, kinds: pass.events.map((e) => e.kind), resigned: pass.events.map((e) => e.resigned), end: endState(s, m) };
+    } finally { s.cleanup(); }
+  })();
+  assert.equal(healthy.status, 'moved', 'healthy: the pass finishes the move');
+
+  const s = sandbox();
+  try {
+    const m = carriedThenHeld(s);
+    const pass = movedPass(s, m, { failRead: (site, reads) => site.fastPath && reads.length === 0 });
+    assert.deepEqual(pass.reads.filter((r) => r.failed), [{ fastPath: true, resign: false, failed: true }], 'fixture: only the first read failed, on the read-only path');
+    assert.ok(pass.reads.some((r) => r.resign && !r.failed), 'the re-sign read the manifest after the failure');
+    assert.equal(pass.viaWrites, 1, 'the locked path appended to the record');
+    assert.equal(pass.outcome.threw, undefined, `no throw: ${pass.outcome.threw?.stack}`);
+    assert.equal(pass.outcome.returned.status, healthy.status, 'the outcome matches the healthy pass');
+    assert.deepEqual(pass.events.map((e) => e.kind), healthy.kinds);
+    assert.deepEqual(pass.events.map((e) => e.resigned), healthy.resigned, 'the re-sign reports what it reports in the healthy pass');
+    assert.equal(readRootBoundFileAt({ dir: m.state, name: WS, root: m.now, coreDir: s.coreDir })?.form, 'bound', 'the manifest verifies for the new folder');
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified');
+    assert.equal(existsSync(m.via), false, 'the record is retired by the generation the locked path wrote');
+    assert.deepEqual(endState(s, m), healthy.end, 'the end state matches the healthy pass');
+  } finally { s.cleanup(); }
+});
+
+test('a manifest that cannot be read at all throws STATE_MOVE_CARRY_FAILED naming it, after the locked path has appended a fresh record generation; the stamp is not written and the record is not retired', () => {
+  const s = sandbox();
+  try {
+    const m = carriedThenHeld(s);
+    const pass = movedPass(s, m, { failRead: () => true });
+    assert.ok(pass.reads.length > 0 && pass.reads.every((r) => r.failed), 'fixture: every manifest read failed');
+    assert.ok(pass.reads.some((r) => r.fastPath), 'fixture: the read-only path read the manifest');
+    assert.ok(pass.reads.some((r) => r.resign), 'fixture: the re-sign read the manifest');
+    assert.equal(pass.outcome.returned, undefined, 'no result is returned');
+    assert.deepEqual({ code: pass.outcome.threw?.code, file: pass.outcome.threw?.file, cause: pass.outcome.threw?.cause?.code },
+      { code: 'STATE_MOVE_CARRY_FAILED', file: WS, cause: 'EIO' });
+    assert.equal(pass.events.some((e) => e.kind === 'state-moved'), false, 'no completed move is reported');
+    assert.deepEqual(readFileSync(m.stampPath), m.oldStamp, 'the stamp bytes are unchanged');
+    assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'moved', 'the move is still pending');
+    // Not a zero-write failure: the record was rewritten with a new generation before the re-sign failed.
+    assert.equal(pass.viaWrites, 1, 'the locked path wrote the record once');
+    assert.ok(existsSync(m.via), 'the record is not retired');
+    assert.notEqual(viaGen(m), m.viaGen, 'the record holds a fresh generation');
+    assert.ok(JSON.parse(readFileSync(m.via, 'utf8')).roots.includes(m.now), 'the record still lists the new folder');
+
+    const again = movedPass(s, m);
+    assert.equal(again.outcome.returned?.status, 'moved', 'a clean pass finishes the move');
+    assert.equal(existsSync(m.via), false, 'and retires the record');
+  } finally { s.cleanup(); }
+});
+
+test('after a failed read on the read-only path, a re-sign whose MAC does not read back throws STATE_MOVE_CARRY_FAILED; the stamp is not written, the record is not retired and the manifest stays signed for the old folder', () => {
+  const s = sandbox();
+  try {
+    const m = carriedThenHeld(s);
+    writeFileSync(`${m.manifest}.mac`, m.oldManifestMac);   // the manifest needs a re-sign again
+    const pass = movedPass(s, m, { failRead: (site, reads) => site.fastPath && reads.length === 0, dropMac: (to) => to === `${m.manifest}.mac` });
+    assert.deepEqual(pass.reads.filter((r) => r.failed), [{ fastPath: true, resign: false, failed: true }], 'fixture: only the first read failed, on the read-only path');
+    assert.equal(pass.viaWrites, 1, 'the locked path appended to the record');
+    assert.equal(pass.outcome.returned, undefined, 'no result is returned');
+    assert.deepEqual({ code: pass.outcome.threw?.code, file: pass.outcome.threw?.file, cause: pass.outcome.threw?.cause?.code },
+      { code: 'STATE_MOVE_CARRY_FAILED', file: WS, cause: 'MAC_READBACK' });
+    assert.equal(pass.events.some((e) => e.kind === 'state-moved'), false, 'no completed move is reported');
+    assert.deepEqual(readFileSync(m.stampPath), m.oldStamp, 'the stamp bytes are unchanged');
+    assert.ok(existsSync(m.via), 'the record is not retired');
+    assert.equal(readRootBoundFileAt({ dir: m.state, name: WS, root: m.now, oldPath: m.old, coreDir: s.coreDir })?.form, 'old-root', 'the manifest is not signed for the new folder');
+  } finally { s.cleanup(); }
+});
