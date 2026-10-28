@@ -501,7 +501,8 @@ function setAside(harnessDir, label) {
  * or copied state is set aside unread under superseded/ and replaced; another
  * install's state and an unresolved move/copy ('ask') refuse new payload writes;
  * existing ~/.core/local/ history stays available to readers;
- * a moved project's new path is appended to its move-via record, its manifest and bootstrap
+ * a moved project's new path is appended to its move-via record (unless the record already lists it
+ * and nothing is left to re-sign, when its lock is not taken), its manifest and bootstrap
  * record are re-signed for that path, the records naming the old path are carried
  * (repointMovedState) and the registry row naming the old path exactly as written is moved. When no
  * step is left to retry (sortMoveSteps), it is re-stamped there, the record is retired, `state-moved`
@@ -908,17 +909,41 @@ export function retireMoveVia({ dir, gen }) {
 }
 
 /**
+ * The move-via record in `dir` as { roots, gen } when eligibleMoveVia accepts it for `oldPath`, its
+ * roots already include `root`, and no control file reads as signed for the old path or a listed root
+ * (nothing is left to re-sign); otherwise null. Read only: no lock is taken and nothing is written. A
+ * read error reads as null, so the caller appends under the lock.
+ */
+function carriedMoveVia({ dir, root, harness, oldPath, coreDir }) {
+  try {
+    const identity = readInstallIdentity({ coreDir });
+    if (!identity) return null;
+    const { rec } = eligibleMoveVia({ dir, secret: identity.secret, stampPath: oldPath, root, harness, throwReadErrors: true });
+    if (!rec?.roots.includes(root)) return null;
+    for (const name of MOVE_CARRY_FILES) {
+      const hit = readMacPair(join(dir, name), rootBoundForms(identity.secret, name, root, oldPath, rec.roots), { throwReadErrors: true });
+      if (RESIGN_FORMS.has(hit?.form)) return null;
+    }
+    return { roots: rec.roots, gen: rec.gen };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The carry step of a move to `real` from the stamp's `oldPath`: append `real` to the move-via record,
- * then re-sign every control file signed for the old path or a root the record lists. The caller
- * writes the stamp and then retires the record by the returned `gen`. `moveVia: { skipped }` names
- * why a record that was there was not merged; a record git tracks is left unwritten, `gen` is null
- * and `moveVia` is { skipped: 'tracked', written: false }.
+ * then re-sign every control file signed for the old path or a root the record lists. A record that
+ * already lists `real`, with no control file left to re-sign (carriedMoveVia), is used as found: its
+ * lock is not taken and it is not rewritten. The caller writes the stamp and then retires the record
+ * by the returned `gen`. `moveVia: { skipped }` names why a record that was there was not merged; a
+ * record git tracks is left unwritten, `gen` is null and `moveVia` is { skipped: 'tracked', written: false }.
  * @returns {{ resigned: ReturnType<typeof rebindMovedControlFiles>, gen: string|null, dir: string, moveVia?: { skipped: string, written?: false } }}
  */
 export function carryMovedControlFiles({ real, harness, oldPath, coreDir = defaultCoreDir() }) {
   const root = canonical(real);
   const dir = join(root, STATE_DIRNAME, assertHarnessName(harness));
-  const { roots, gen, moveVia } = appendMoveVia({ dir, from: oldPath, root, harness, coreDir });
+  const { roots, gen, moveVia } = carriedMoveVia({ dir, root, harness, oldPath, coreDir })
+    ?? appendMoveVia({ dir, from: oldPath, root, harness, coreDir });
   return { resigned: rebindMovedControlFiles({ real: root, harness, oldPath, viaRoots: roots, coreDir }), gen, dir, ...(moveVia ? { moveVia } : {}) };
 }
 

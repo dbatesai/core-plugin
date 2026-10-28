@@ -861,6 +861,72 @@ test('cleanup leaves a record another attempt appended after this one took its s
   } finally { s.cleanup(); }
 });
 
+// ---------- a write while a move is incomplete and its record already lists this root ----------
+
+/** A bound project moved and written once with the cache lock held: the carry landed, the stamp still names the old path. */
+function incompleteCarried(s) {
+  const m = movedBound(s);
+  const cacheLock = join(dirname(projectCachePath(m.now)), '.state-cache.lock');
+  const r = withFileLock(cacheLock, () => touchProject(s.coreDir, { root: m.now, harness: H }));
+  assert.deepEqual(r.events.find((e) => e.kind === 'state-move-incomplete')?.retry, [{ step: 'cache', status: 'held', count: 0, reason: 'LOCK_HELD' }], 'fixture: the move waits on the cache');
+  assert.deepEqual(readFileSync(m.stamp), m.stampBytes, 'fixture: the stamp still names the old folder');
+  assert.ok(readVia(m.dir)?.roots.includes(m.now), 'fixture: the record lists the new root');
+  for (const name of [WS, BOOT]) {
+    const { body, mac } = pair(m.now, name);
+    assert.equal(mac, boundMac(s.coreDir, name, body, m.now), `fixture: ${name} is signed for the new root`);
+  }
+  return { ...m, cacheLock };
+}
+
+test('a write while the move is incomplete, whose record already lists this root and whose control files are carried, does not take the record lock', () => {
+  const s = sandbox();
+  try {
+    const m = incompleteCarried(s);
+    const viaBytes = readFileSync(join(m.dir, VIA));
+    const out = withFileLock(m.cacheLock, () => withFileLock(join(m.dir, `${VIA}.lock`),
+      () => stateDir({ root: m.now, harness: H, coreDir: s.coreDir, forWrite: true })));
+    assert.equal(out?.status, 'moved-incomplete');
+    assert.equal(out.dir, m.dir);
+    assert.deepEqual(readFileSync(join(m.dir, VIA)), viaBytes, 'the record is not rewritten');
+    assert.deepEqual(readFileSync(m.stamp), m.stampBytes, 'the stamp still names the old folder');
+    const done = touchProject(s.coreDir, { root: m.now, harness: H });
+    assert.ok(done.events.some((e) => e.kind === 'state-moved'), 'the next free write finishes the move');
+    assert.equal(existsSync(join(m.dir, VIA)), false, 'the record is retired by its own generation');
+  } finally { s.cleanup(); }
+});
+
+test('control: with the record lock held, a move to a root the record does not list still throws STATE_MOVE_CARRY_FAILED naming move-via', () => {
+  const s = sandbox();
+  try {
+    const m = incompleteCarried(s);
+    const c = join(s.base, 'Projects', 'C');
+    renameSync(m.now, c);
+    registerProject(s.coreDir, c);
+    const cDir = join(c, '_core', H);
+    const stampBytes = readFileSync(join(cDir, 'stamp'));
+    const err = withFileLock(join(cDir, `${VIA}.lock`), () => thrown(() => stateDir({ root: c, harness: H, coreDir: s.coreDir, forWrite: true })));
+    assert.equal(err?.code, 'STATE_MOVE_CARRY_FAILED');
+    assert.equal(err.file, VIA);
+    assert.equal(err.cause?.code, 'LOCK_HELD');
+    assert.deepEqual(readFileSync(join(cDir, 'stamp')), stampBytes, 'the stamp bytes are unchanged');
+    assert.equal(classifyStamp({ root: c, harness: H, coreDir: s.coreDir }).status, 'moved', 'the move is still pending');
+  } finally { s.cleanup(); }
+});
+
+test('control: with the record lock held, a listed root whose control file still needs a re-sign throws STATE_MOVE_CARRY_FAILED naming move-via', () => {
+  const s = sandbox();
+  try {
+    const m = incompleteCarried(s);
+    bindTo(s.coreDir, m.dir, WS, m.p);
+    const err = withFileLock(m.cacheLock, () => withFileLock(join(m.dir, `${VIA}.lock`),
+      () => thrown(() => stateDir({ root: m.now, harness: H, coreDir: s.coreDir, forWrite: true }))));
+    assert.equal(err?.code, 'STATE_MOVE_CARRY_FAILED');
+    assert.equal(err.file, VIA);
+    assert.equal(err.cause?.code, 'LOCK_HELD');
+    assert.deepEqual(readFileSync(m.stamp), m.stampBytes, 'the stamp bytes are unchanged');
+  } finally { s.cleanup(); }
+});
+
 // ---------- a move-via record the readers skip is skipped by the carry and the consume too ----------
 
 const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
