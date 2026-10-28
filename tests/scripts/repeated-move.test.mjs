@@ -494,3 +494,104 @@ test('outside a migration a project folder holding the migration marker stays of
     assert.deepEqual(inside.receipts, [{ folder: m.state, status: 'deferred-in-migration' }]);
   } finally { s.cleanup(); }
 });
+
+/**
+ * A first migration at Projects/Old stopped part-way, then the folder renamed to Projects/New and a legacy
+ * workspace registered there. The first migration's metrics marker could not be written (a folder stood in
+ * its place), so it left the migration marker down, the stamp naming the old folder, no receipt, and a
+ * metrics pin in the project folder signed for the old folder. The new legacy workspace has a metrics pin
+ * of its own only when `pin` is set. The resumed migration's first moved pass meets the marker.
+ */
+function interruptedThenMoved(s, { pin = true } = {}) {
+  const old = s.mk('Projects', 'Old');
+  s.mk('Projects', 'Old', '_metrics');
+  const wsOld = join(s.coreDir, 'workspaces', 'legacy-old');
+  mkdirSync(join(wsOld, 'metrics'), { recursive: true });
+  writeFileSync(join(wsOld, 'workspace.json'), JSON.stringify({ workspace_id: 'legacy-old', agent_name: 'Plover' }));
+  writeFileSync(join(wsOld, 'metrics', 'storage-path.txt'), join(old, '_metrics'));
+  const rows = [{ workspace_id: 'legacy-old', name: 'legacy-old', path: old }];
+  writeFileSync(join(s.coreDir, 'index.json'), JSON.stringify(rows, null, 2));
+  const table = { version: 1, entries: { 'legacy-old': { harness: H, evidence: 'fixture' } } };
+  writeFileSync(join(s.coreDir, 'migrate-harness-table.json'), JSON.stringify(table));
+  registerProject(s.coreDir, old);
+  touchProject(s.coreDir, { root: old, harness: H, when: WHEN });
+  const obstruction = join(old, '_core', H, 'metrics-ever-external.txt');
+  mkdirSync(obstruction, { recursive: true });
+  const first = applyMigration({ root: old, harness: H, coreDir: s.coreDir, table });
+  assert.deepEqual({ status: first.status, code: first.code }, { status: 'legacy-held', code: 'METRICS_MARKER_UNPERSISTED' }, 'fixture: the first migration stopped part-way');
+  assert.equal(readPinSigned({ dir: join(old, '_core', H, 'metrics'), root: old, coreDir: s.coreDir }), join(old, '_metrics'), 'fixture: the stopped migration left a pin signed for the old folder');
+  rmSync(obstruction, { recursive: true });
+
+  const now = join(s.base, 'Projects', 'New');
+  renameSync(old, now);
+  registerProject(s.coreDir, now);
+  const ws = join(s.coreDir, 'workspaces', 'legacy-new');
+  mkdirSync(join(ws, 'metrics'), { recursive: true });
+  writeFileSync(join(ws, 'workspace.json'), JSON.stringify({ workspace_id: 'legacy-new', agent_name: 'Plover' }));
+  writeFileSync(join(ws, 'capability-history.jsonl'), '{"row":1}\n');
+  if (pin) writeFileSync(join(ws, 'metrics', 'storage-path.txt'), join(now, '_metrics'));
+  writeFileSync(join(s.coreDir, 'index.json'), JSON.stringify([...rows, { workspace_id: 'legacy-new', name: 'legacy-new', path: now }], null, 2));
+  table.entries['legacy-new'] = { harness: H, evidence: 'fixture' };
+  writeFileSync(join(s.coreDir, 'migrate-harness-table.json'), JSON.stringify(table));
+
+  const state = join(now, '_core', H);
+  const stampPath = join(state, 'stamp');
+  const verdict = classifyStamp({ root: now, harness: H, coreDir: s.coreDir });
+  assert.deepEqual({ status: verdict.status, oldPath: verdict.oldPath }, { status: 'moved', oldPath: old }, 'fixture: the stamp reads as moved from the old folder');
+  assert.ok(existsSync(join(state, '.migrating')), 'fixture: the stopped migration\'s marker is down at the new folder');
+  assert.equal(existsSync(join(state, RECEIPT)), false, 'fixture: no receipt at the new folder');
+  assert.equal(readPinSigned({ dir: join(state, 'metrics'), root: old, coreDir: s.coreDir }), join(old, '_metrics'), 'fixture: the project folder\'s pin is signed for the old folder');
+  const row = buildManifest({ coreDir: s.coreDir, table, applyHarness: H }).entries.find((e) => e.workspace_id === 'legacy-new');
+  assert.deepEqual({ class: row?.class, path: row?.path }, { class: 'migrate', path: now }, 'fixture: the legacy row is migrated at the new folder');
+  return { old, now, state, stampPath, oldStamp: readFileSync(stampPath), table, marker: join(state, '.migrating'), via: join(state, 'move-via') };
+}
+
+for (const pin of [true, false]) {
+  const shape = pin ? 'with a metrics pin' : 'with no metrics pin';
+  test(`a first migration stopped part-way and resumed after a move, ${shape}, leaves the stamp for after the migration; the old folder's pin is carried by the check record's pass once the marker is off, and the drift check finishes the move`, () => {
+    const s = sandbox();
+    try {
+      const m = interruptedThenMoved(s, { pin });
+      const events = [];
+      const applied = applyMigration({ root: m.now, harness: H, coreDir: s.coreDir, table: m.table, onEvent: (e) => events.push(e) });
+      assert.equal(applied.status, 'migrated', JSON.stringify(applied));
+      assert.equal(applied.move_waiting, undefined);
+      assert.deepEqual(readFileSync(m.stampPath), m.oldStamp, 'the stamp still names the old folder');
+      assert.ok(existsSync(m.via), 'the move-via record is kept for the pass that finishes the move');
+      assert.deepEqual(events.map((e) => e.kind), Array(4).fill('state-move-incomplete'), 'the two state writes, the manifest update and the check record each report a waiting move');
+      for (const e of events) assert.deepEqual(e.retry.map((r) => [r.step, r.status]), [['receipt', 'deferred-in-migration']]);
+      const pins = events.map((e) => e.repointed.pins.map((p) => [p.folder, p.status]));
+      // A legacy pin is copied over the old one and signed for the new folder by the migration itself.
+      assert.deepEqual(pins, [[], [], [], [[join(m.state, 'metrics'), pin ? 'already-current' : 'repointed']]],
+        'the passes made with the marker down do not see the project folder\'s pin; the check record\'s pass does');
+      assert.equal(readPinSigned({ dir: join(m.state, 'metrics'), root: m.now, coreDir: s.coreDir }), join(m.now, '_metrics'), 'the pin verifies for the new folder');
+      assert.equal(JSON.parse(readFileSync(join(m.state, RECEIPT), 'utf8')).root, m.now, 'the receipt is written for the new folder');
+      assert.equal(existsSync(m.marker), false, 'the migration marker is removed');
+
+      const drift = driftCheck(s, m.now);
+      assert.equal(drift.status, 0, drift.out);
+      assert.deepEqual(drift.json.events, [`state-moved (was ${m.old})`]);
+      assert.equal(classifyStamp({ root: m.now, harness: H, coreDir: s.coreDir }).status, 'verified', 'the drift check finished the move');
+      assert.equal(existsSync(m.via), false, 'the move-via record is retired');
+    } finally { s.cleanup(); }
+  });
+
+  test(`the migrate CLI resuming a first migration after a move, ${shape}: --apply reports the move waiting on the deferred receipt and leaves the stamp, and the drift check reports state-moved`, () => {
+    const s = sandbox();
+    try {
+      const m = interruptedThenMoved(s, { pin });
+      const r = applyCli(s, m);
+      assert.equal(r.status, 0, r.out);
+      assert.equal(r.json?.status, 'migrated', r.out);
+      assert.deepEqual(r.json.events, [`state-move-incomplete (was ${m.old}) waiting on: receipt (deferred-in-migration)`]);
+      assert.deepEqual(readFileSync(m.stampPath), m.oldStamp, 'the stamp still names the old folder');
+      assert.ok(existsSync(m.via), 'the move-via record is kept');
+
+      const drift = driftCheck(s, m.now);
+      assert.equal(drift.status, 0, drift.out);
+      assert.deepEqual(drift.json.events, [`state-moved (was ${m.old})`]);
+      assert.equal(existsSync(m.via), false, 'the move-via record is retired');
+      assert.equal(readPinSigned({ dir: join(m.state, 'metrics'), root: m.now, coreDir: s.coreDir }), join(m.now, '_metrics'), 'the pin verifies for the new folder');
+    } finally { s.cleanup(); }
+  });
+}
