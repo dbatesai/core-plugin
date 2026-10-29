@@ -133,6 +133,8 @@ during weekly sync.
 
 Location: `<project>/_memories/observations/<YYYY-MM>/obs-<timestamp>-<slug>.md`. Date-organized for browsability — observations are high-volume; flat-with-prefix at the unit-store root would overwhelm. This is the explicit observation exception to the flat-layout rule.
 
+Stamp each new observation's creation baseline as the very next command after you write it, with the same `--stamp-created … --kind unit` command as §Graduation step 8.
+
 You auto-extract `references-person` and `references-topic` at write time using the topic vocabulary at `<project>/_core/_agent/topics.md` plus your own judgment. If you encounter a person or topic not in the vocabulary, add it yourself and narrate it. When you assign `confidence-level` on an observation, the pattern catalog at `references/confidence-assignment-guide.md` is the reference — the sourced / inferred / reconstructed call is the same whether an extractor or you is making it.
 
 ### External-source observations — three-layer filtering
