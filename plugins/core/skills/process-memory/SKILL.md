@@ -55,6 +55,8 @@ For each of these patterns in the recent conversation, write the observation now
 
 Write to `<project>/_memories/observations/<YYYY-MM>/obs-<timestamp>-<slug>.md` per the spec at `protocols/data-storage.md §Tier 1`, OR to `<project>/_memories/obs-<descriptive-slug>.md` if the observation has unit-shaped weight (rich edges, durable sources, ongoing relevance).
 
+After you write each new unit or observation, run `node <scripts>/lifecycle-detect.mjs "<project>" --stamp-created "<path>" --kind unit` as the very next command, so the edit guard treats the file as CORE's own write.
+
 Then narrate in plain voice: "Captured N observations from this session before processing." If zero, say "Scanned the session; nothing missed." One line is enough — don't burn a paragraph defending the scan.
 
 ---
