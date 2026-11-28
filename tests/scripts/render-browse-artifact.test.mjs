@@ -19,8 +19,9 @@ import { spawnSync, execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { symlinkSync, realpathSync } from 'node:fs';
+import { symlinkSync, realpathSync, linkSync } from 'node:fs';
 import { stageLostName } from '../helpers/lost-name-lookup.mjs';
+import { linkFolder } from '../helpers/links.mjs';
 // A junction needs no privilege on Windows, and it is what an unprivileged process can plant there.
 const DIR_LINK = process.platform === 'win32' ? 'junction' : 'dir';
 
@@ -1118,11 +1119,11 @@ rtest('CLI: --metrics-cache with a pre-seeded cache embeds it, reports metrics_s
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a --metrics-cache path that links into _memories/ is refused on its real target; nothing is written to the store', { skip: process.platform === 'win32' }, async () => {
+test('a --metrics-cache path that links into _memories/ is refused on its real target; nothing is written to the store', async () => {
   const { root, mem, home } = fixtureProject();
   try {
     const before = readdirSync(mem).sort();
-    symlinkSync(mem, join(root, 'cache-alias'));
+    linkFolder(mem, join(root, 'cache-alias'));
     await assert.rejects(
       () => renderBrowseArtifact(root, {
         outPath: join(root, 'out', 'view.html'), home, metricsProvider: stubMetrics,
@@ -1151,22 +1152,28 @@ test('a cache nested inside _core/_scratch/ gets the scratch ignore file before 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a metrics cache outside the project, or reached through a folder that links outside, is refused before anything is read or written', { skip: process.platform === 'win32' }, async () => {
+test('a metrics cache outside the project, or reached through a folder that links outside, is refused before anything is read or written', async () => {
   const { root } = fixtureProject();
   const outside = mkdtempSync(join(tmpdir(), 'cache-outside-'));
   try {
     let ran = 0;
     const provider = async () => { ran += 1; return { report: 'R', mechanics: { status: 'ok' } }; };
-    for (const cache of [join(outside, 'c.json'), (symlinkSync(outside, join(root, 'alias')), join(root, 'alias', 'c.json'))]) {
+    for (const cache of [join(outside, 'c.json'), (linkFolder(outside, join(root, 'alias')), join(root, 'alias', 'c.json'))]) {
       await assert.rejects(() => resolveMetricsForRender(root, { metricsProvider: provider, metricsCachePath: cache, generatedAt: '2026-10-05T00:00:00.000Z' }), (e) => e.code === 'CACHE_OUTSIDE_PROJECT');
     }
     assert.equal(ran, 0);
     assert.deepEqual(readdirSync(outside), []);
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});
+
+test('a metrics cache inside the project is written mode 0600', { skip: process.platform === 'win32' && 'file permission modes are POSIX' }, async () => {
+  const { root } = fixtureProject();
+  try {
     const inside = join(root, '_core', '_scratch', 'c.json');
     mkdirSync(join(root, '_core', '_scratch'), { recursive: true });
-    await resolveMetricsForRender(root, { metricsProvider: provider, metricsCachePath: inside, generatedAt: '2026-10-05T00:00:00.000Z' });
+    await resolveMetricsForRender(root, { metricsProvider: async () => ({ report: 'R', mechanics: { status: 'ok' } }), metricsCachePath: inside, generatedAt: '2026-10-05T00:00:00.000Z' });
     assert.equal(statSync(inside).mode & 0o777, 0o600);
-  } finally { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 rtest('the renderer makes the scratch ignore file before a nested cache is written', async () => {
@@ -1184,8 +1191,7 @@ rtest('the renderer makes the scratch ignore file before a nested cache is writt
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a hard-linked cache file inside the project is refused before it is read', { skip: process.platform === 'win32' }, async () => {
-  const { linkSync } = await import('node:fs');
+test('a hard-linked cache file inside the project is refused before it is read', async () => {
   const { root } = fixtureProject();
   const outside = mkdtempSync(join(tmpdir(), 'cache-link-'));
   try {

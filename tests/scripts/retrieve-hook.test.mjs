@@ -524,13 +524,13 @@ test('a registered project is injected, and so is a session started in one of it
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a migration fence stops retrieval and its receipt names the real reason, not pipeline-error', { skip: process.platform === 'win32' }, async () => {
-  const { symlinkSync, existsSync: ex2, readFileSync: rf } = await import('node:fs');
+test('a migration fence stops retrieval and its receipt names the real reason, not pipeline-error', async () => {
+  const { existsSync: ex2, readFileSync: rf } = await import('node:fs');
   for (const [shape, expected] of [['marker', 'migration-in-progress'], ['linked state', 'state-untrusted']]) {
     const root = makeStore(mkdtempSync(join(tmpdir(), 'rh-fence-')));
     try {
       if (shape === 'marker') { mkd(join(root, '_core', 'claude-code'), { recursive: true }); wf(join(root, '_core', 'claude-code', '.migrating'), ''); }
-      else { const other = mkdtempSync(join(tmpdir(), 'rh-fence-other-')); symlinkSync(other, join(root, '_core')); }
+      else { const other = mkdtempSync(join(tmpdir(), 'rh-fence-other-')); linkFolder(other, join(root, '_core')); }
       const r = runHookProcess('widget decision', {}, root);
       assert.equal(r.status, 0);
       assert.doesNotMatch(r.stdout, /dc-1-widget/, `${shape}: nothing retrieved`);

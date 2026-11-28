@@ -10,6 +10,7 @@ import {
 } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
 
 const LOCK_MODULE = fileURLToPath(new URL('../../plugins/core/skills/core/scripts/file-lock.mjs', import.meta.url));
+const MODES_SKIP = process.platform === 'win32' ? 'folder permission modes are POSIX' : process.getuid?.() === 0 ? 'root is not bound by folder permission modes' : false;
 
 // Genuinely concurrent child processes (spawnSync would serialize the "race").
 function spawnAsync(args, env = {}) {
@@ -380,7 +381,7 @@ test('inspectFileLock: absent is unheld; a YOUNG corrupt lock is held; an OLD co
 // and returned released:true over a live lock. Inject a real failure (read-only
 // parent dir → EACCES) and prove it fails closed. POSIX-only injection; the
 // ENOENT-tolerant branch (superseded + GC'd) is covered by the supersession test.
-test('release fails CLOSED when the tombstone rename cannot be performed — no false success', { skip: process.platform === 'win32' }, async () => {
+test('release fails CLOSED when the tombstone rename cannot be performed — no false success', { skip: MODES_SKIP }, async () => {
   const { chmodSync } = await import('node:fs');
   const dir = mkdtempSync(join(tmpdir(), 'rel-fail-'));
   const lock = join(dir, 'x.lock');
@@ -402,7 +403,7 @@ test('release fails CLOSED when the tombstone rename cannot be performed — no 
 
 // The operator RECOVERY path lied the same way — force release
 // swallowed removal failures and reported released:true.
-test('force release fails CLOSED when removal cannot be performed — recovery never lies', { skip: process.platform === 'win32' }, async () => {
+test('force release fails CLOSED when removal cannot be performed — recovery never lies', { skip: MODES_SKIP }, async () => {
   const { chmodSync } = await import('node:fs');
   const dir = mkdtempSync(join(tmpdir(), 'force-fail-'));
   const lock = join(dir, 'x.lock');

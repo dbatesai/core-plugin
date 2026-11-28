@@ -2,7 +2,7 @@
 // project copy is the only one read, the old folder is never written, and research waits to be asked.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, existsSync, symlinkSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, existsSync, readdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -68,17 +68,22 @@ test('a deleted local copy never falls back to the old folder, and a local copy 
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
-test('links are listed, not followed; research copies only when asked', { skip: process.platform === 'win32' }, () => {
-  const { base, home, root, agent } = setup();
-  try {
-    writeFileSync(join(base, 'secret'), 'outside\n');
-    symlinkSync(join(base, 'secret'), join(home, '.core', 'agents', 'link.md'));
-    const r = importAgentNotes({ root, home, research: true });
-    assert.deepEqual(r.results.find(x => x.family === 'agents').omitted, ['link.md']);
-    assert.ok(!existsSync(join(agent, 'agents', 'link.md')));
-    assert.equal(readFileSync(join(root, '_outputs', 'research', 'index.json'), 'utf8'), '{"documents":[]}\n');
-  } finally { rmSync(base, { recursive: true, force: true }); }
-});
+const LINKS_IN_SOURCE = {
+  file: [FILE_LINK_SKIP, (base, home) => { writeFileSync(join(base, 'secret'), 'outside\n'); linkFile(join(base, 'secret'), join(home, '.core', 'agents', 'link.md')); return 'link.md'; }],
+  folder: [false, (base, home) => { mkdirSync(join(base, 'secret')); writeFileSync(join(base, 'secret', 'x.md'), 'outside\n'); linkFolder(join(base, 'secret'), join(home, '.core', 'agents', 'link')); return 'link'; }],
+};
+for (const [shape, [skip, plant]] of Object.entries(LINKS_IN_SOURCE)) {
+  test(`a ${shape} link is listed, not followed; research copies only when asked`, { skip }, () => {
+    const { base, home, root, agent } = setup();
+    try {
+      const name = plant(base, home);
+      const r = importAgentNotes({ root, home, research: true });
+      assert.deepEqual(r.results.find(x => x.family === 'agents').omitted, [name]);
+      assert.ok(!existsSync(join(agent, 'agents', name)));
+      assert.equal(readFileSync(join(root, '_outputs', 'research', 'index.json'), 'utf8'), '{"documents":[]}\n');
+    } finally { rmSync(base, { recursive: true, force: true }); }
+  });
+}
 
 test('both profile files are kept under their own names', () => {
   const { base, home, root, agent } = setup();
@@ -129,7 +134,8 @@ test('an unfinished family is staged, recorded as pending, finished when its cop
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
-test('an unreadable source is not recorded and leaves nothing half-copied; a receipt of the wrong shape copies nothing', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+const MODES_SKIP = process.platform === 'win32' ? 'file permission modes are POSIX' : process.getuid?.() === 0 ? 'root is not bound by file permission modes' : false;
+test('an unreadable source is not recorded and leaves nothing half-copied', { skip: MODES_SKIP }, async () => {
   const { chmodSync } = await import('node:fs');
   const { base, home, root, agent } = setup();
   try {
@@ -143,32 +149,39 @@ test('an unreadable source is not recorded and leaves nothing half-copied; a rec
     assert.equal(JSON.parse(readFileSync(join(agent, 'import-receipt.json'), 'utf8')).families.agents, undefined);
     assert.equal(importAgentNotes({ root, home }).status, 'ok', 'tried again once readable');
     assert.equal(readFileSync(join(agent, 'agents', 'retired', 'old.md'), 'utf8'), 'old\n');
-
-    const { root: root2, agent: agent2, base: base2 } = setup();
-    try {
-      mkdirSync(agent2, { recursive: true });
-      writeFileSync(join(agent2, '.gitignore'), '*\n');
-      writeFileSync(join(agent2, 'import-receipt.json'), '{"families":[]}');
-      const bad = importAgentNotes({ root: root2, home });
-      assert.equal(bad.status, 'receipt-invalid');
-      assert.equal(existsSync(join(agent2, 'topics.md')), false);
-    } finally { rmSync(base2, { recursive: true, force: true }); }
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
-test('a linked local note is held and reported as not readable', { skip: process.platform === 'win32' }, () => {
+test('a receipt of the wrong shape copies nothing', () => {
   const { base, home, root, agent } = setup();
   try {
     mkdirSync(agent, { recursive: true });
-    writeFileSync(join(base, 'elsewhere.md'), 'outside\n');
-    symlinkSync(join(base, 'elsewhere.md'), join(agent, 'topics.md'));
-    const r = importAgentNotes({ root, home });
-    assert.equal(r.status, 'partial');
-    assert.equal(r.results.find((x) => x.family === 'topics').result, 'held');
-    assert.equal(r.notes['topics.md'], 'link');
-    assert.equal(r.notes['dm-profile.md'], 'ok');
+    writeFileSync(join(agent, '.gitignore'), '*\n');
+    writeFileSync(join(agent, 'import-receipt.json'), '{"families":[]}');
+    const bad = importAgentNotes({ root, home });
+    assert.equal(bad.status, 'receipt-invalid');
+    assert.equal(existsSync(join(agent, 'topics.md')), false);
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
+
+const LINKED_LOCAL_NOTES = {
+  file: [FILE_LINK_SKIP, 'topics', 'topics.md', (base, agent) => { writeFileSync(join(base, 'elsewhere.md'), 'outside\n'); linkFile(join(base, 'elsewhere.md'), join(agent, 'topics.md')); }],
+  folder: [false, 'agents', 'agents', (base, agent) => { mkdirSync(join(base, 'elsewhere')); linkFolder(join(base, 'elsewhere'), join(agent, 'agents')); }],
+};
+for (const [shape, [skip, family, note, plant]] of Object.entries(LINKED_LOCAL_NOTES)) {
+  test(`a local note that is a ${shape} link is held and reported as not readable`, { skip }, () => {
+    const { base, home, root, agent } = setup();
+    try {
+      mkdirSync(agent, { recursive: true });
+      plant(base, agent);
+      const r = importAgentNotes({ root, home });
+      assert.equal(r.status, 'partial');
+      assert.equal(r.results.find((x) => x.family === family).result, 'held');
+      assert.equal(r.notes[note], 'link');
+      assert.equal(r.notes['dm-profile.md'], 'ok');
+    } finally { rmSync(base, { recursive: true, force: true }); }
+  });
+}
 
 test('a pending record that names a folder not provably this import\'s own is held and the folder left as found', () => {
   const { base, home, root, agent } = setup();

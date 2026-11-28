@@ -18,6 +18,7 @@ const CORE = join(REPO, 'plugins/core/skills/core');
 const GATE = pathToFileURL(join(REPO, 'tests/scripts/fs-confine.mjs')).href;
 const isWin = process.platform === 'win32';
 const isRoot = process.getuid?.() === 0;
+const CHMOD_SKIP = isWin || isRoot ? 'chmod denial needs POSIX non-root' : false;
 
 function project({ withUnits = true } = {}) {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'project-only-')));
@@ -146,7 +147,7 @@ test('the root must resolve to a real directory, and never the home or a filesys
   } finally { p.cleanup(); }
 });
 
-test('only restrictions in the unverified manifest take effect; an unreadable one holds capture', { skip: isWin || isRoot ? 'chmod denial needs POSIX non-root' : false }, () => {
+test('only restrictions in the unverified manifest take effect; an unreadable one holds capture', { skip: CHMOD_SKIP }, () => {
   const p = project();
   try {
     const ctx = projectOnlyContext({ root: p.root });
@@ -591,7 +592,17 @@ test('after pickup-archive the automatic hooks run again; another harness with p
   } finally { p.cleanup(); }
 });
 
-test('explicit retrieval: when the boundary check itself fails (not plain absence) retrieval refuses before reading the store; an absent store is still an ordinary empty result', { skip: isWin || isRoot }, async () => {
+test('explicit retrieval: an absent store is an ordinary empty result, not a refusal', async () => {
+  const { storeBoundaryProblem } = await import('../../plugins/core/skills/core/scripts/generate-summary-index.mjs');
+  const RC = join(CORE, 'scripts/retrieve-context.mjs');
+  const c = project({ withUnits: false });
+  try {
+    assert.equal(storeBoundaryProblem(c.root), null);
+    assert.equal(confined(c.root, [RC, c.root, 'anything']).status, 0);
+  } finally { c.cleanup(); }
+});
+
+test('explicit retrieval: when the boundary check itself fails (not plain absence) retrieval refuses before reading the store', { skip: CHMOD_SKIP }, async () => {
   const { storeBoundaryProblem } = await import('../../plugins/core/skills/core/scripts/generate-summary-index.mjs');
   const RC = join(CORE, 'scripts/retrieve-context.mjs');
   // _memories/_lib exists but can't be listed: the link check on its files can't run.
@@ -647,12 +658,6 @@ test('explicit retrieval: when the boundary check itself fails (not plain absenc
       assert.deepEqual(r.violations, []);
     } finally { chmodSync(join(e.root, '_memories'), 0o755); }
   } finally { e.cleanup(); }
-  // Plain absence is not a refusal.
-  const c = project({ withUnits: false });
-  try {
-    assert.equal(storeBoundaryProblem(c.root), null);
-    assert.equal(confined(c.root, [RC, c.root, 'anything']).status, 0);
-  } finally { c.cleanup(); }
 });
 
 // ---------- purge from the folder alone ----------
@@ -985,13 +990,22 @@ test('graph-walk refuses a seed that is not inside the store it is walked agains
   } finally { p.cleanup(); }
 });
 
-test('the project-only hint is "no" when the marker is plainly absent and "yes" when it exists but cannot be read; graph-walk then applies its whole-store link check', { skip: isWin || isRoot }, async () => {
+test('the project-only hint is "no" when the marker is plainly absent', async () => {
   const { projectOnlyHint } = await import('../../plugins/core/skills/core/scripts/project-only.mjs');
   const p = project({ withUnits: false });
   try {
     assert.equal(projectOnlyHint(p.root), false, 'no .core at all');
     mkdirSync(join(p.root, '_core')); assert.equal(projectOnlyHint(p.root), false, '.core without the marker');
-    const marker = join(p.root, '_core', PROJECT_ONLY_DIR); mkdirSync(marker);
+    mkdirSync(join(p.root, '_core', PROJECT_ONLY_DIR));
+    assert.equal(projectOnlyHint(p.root), false, 'an empty marker folder is not active');
+  } finally { p.cleanup(); }
+});
+
+test('the project-only hint is "yes" when the marker exists but cannot be read; graph-walk then applies its whole-store link check', { skip: CHMOD_SKIP }, async () => {
+  const { projectOnlyHint } = await import('../../plugins/core/skills/core/scripts/project-only.mjs');
+  const p = project({ withUnits: false });
+  try {
+    const marker = join(p.root, '_core', PROJECT_ONLY_DIR); mkdirSync(marker, { recursive: true });
     assert.equal(projectOnlyHint(p.root), false, 'an empty marker folder is not active');
     const mem = join(p.root, '_memories'); mkdirSync(mem);
     const u = (id, edge) => `---\nid: ${id}\ntype: decision\nstatus: active\ncreated: 2026-10-01\nupdated: 2026-10-01\ntopics: [w]\nsources: [PROJECT.md]\n${edge ? `edges:\n  - { type: depends-on, target: ${edge} }\n` : ''}---\n${id} body.\n`;

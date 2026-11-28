@@ -55,12 +55,20 @@ test('piped --json output arrives whole when the report is larger than one pipe 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('a store with no _memories/ has no units; a subfolder that will not list is reported read-only', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+test('a store with no _memories/ has no units', async () => {
+  const { detectStore } = await import('../../plugins/core/skills/core/scripts/lifecycle-detect.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'lifecycle-empty-'));
+  try {
+    assert.deepEqual(detectStore(dir).files, []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+const MODES_SKIP = process.platform === 'win32' ? 'folder permission modes are POSIX' : process.getuid?.() === 0 ? 'root is not bound by folder permission modes' : false;
+test('a subfolder that will not list is reported read-only', { skip: MODES_SKIP }, async () => {
   const { detectStore } = await import('../../plugins/core/skills/core/scripts/lifecycle-detect.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'lifecycle-unlistable-'));
   const locked = join(dir, '_memories', 'observations');
   try {
-    assert.deepEqual(detectStore(dir).files, []);
     mkdirSync(locked, { recursive: true });
     writeFileSync(join(locked, 'obs-hidden.md'), '---\nid: x\n---\nbody\n');
     chmodSync(locked, 0o000);

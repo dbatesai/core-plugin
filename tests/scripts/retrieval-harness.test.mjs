@@ -176,7 +176,7 @@ test('falsifier A: mutating unit files after capture cannot change any measured 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('falsifier B: every arm completes against the capture with the store UNREADABLE (fs-stub equivalent)', { skip: process.platform === 'win32' }, async () => {
+test('falsifier B: every arm completes against the capture with the store UNREADABLE (fs-stub equivalent)', { skip: process.platform === 'win32' ? 'folder permission modes are POSIX' : process.getuid?.() === 0 ? 'root is not bound by folder permission modes' : false }, async () => {
   const { mkdtempSync, cpSync, rmSync, chmodSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { loadSnapshot } = await import(pathToFileURL(join(SCRIPTS, 'generate-summary-index.mjs')).href);

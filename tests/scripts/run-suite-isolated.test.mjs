@@ -13,7 +13,8 @@ const RUNNER = fileURLToPath(new URL('../../scripts/release/run-suite-isolated.m
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const FIX = (n) => `tests/isolated-controls/${n}.control.mjs`;
 const run = (file, extra = {}) => spawnSync(process.execPath, [RUNNER, file], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '', CORE_TEST_ACCOUNT_HOME: '', NODE_TEST_CONTEXT: undefined, ...extra } });
-const skip = process.platform === 'win32' || (process.getuid && process.getuid() === 0);
+const skip = process.platform === 'win32' ? 'the protected ~/.core is a folder ACL deny the hosted Windows runner account is not bound by'
+  : process.getuid && process.getuid() === 0 ? 'root is not bound by the read-only ~/.core' : false;
 
 test('a test that writes into the protected ~/.core fails the run, with EACCES before any file exists', { skip }, () => {
   const r = run(FIX('stray-write'));
