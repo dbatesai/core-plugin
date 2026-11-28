@@ -91,3 +91,17 @@ test('every skill that runs CORE scripts pre-approves exactly that shape in allo
     assert.ok(!/^\s*-\s*Bash\s*$/m.test(fm), `${rel}: no bare Bash grant — that is Bash(*) for the turn`);
   }
 });
+
+// An unquoted path breaks at a space and fails with `Cannot find module`, which the
+// skills otherwise read as an unresolved root and skip every step. The quoting rule
+// lives once in core/SKILL.md; the companions and startup's failure paragraph point to it.
+test('a script path holding a space: core/SKILL.md says to double-quote it, startup retries quoted, companions point to the rule', () => {
+  const core = readFileSync(join(SKILLS, 'core', 'SKILL.md'), 'utf8');
+  assert.match(core, /contains a space[^.]*double quotes/, 'core/SKILL.md names the space case and the quoting fix');
+  const startup = readFileSync(join(SKILLS, 'core', 'protocols', 'startup.md'), 'utf8');
+  assert.match(startup, /stops at a space[^.]*needed quotes: retry/, 'startup retries a space-split path quoted before skipping');
+  for (const name of ['configure-project', 'finalize', 'memory-view', 'process-memory', 'metrics']) {
+    const src = readFileSync(join(SKILLS, name, 'SKILL.md'), 'utf8');
+    assert.match(src, /double-quote the script path if it contains a space/, `${name}/SKILL.md points to the quoting rule`);
+  }
+});
