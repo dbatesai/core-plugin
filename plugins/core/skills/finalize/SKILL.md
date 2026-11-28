@@ -46,6 +46,8 @@ Use the context you already have. Do not re-read the transcript from the top; do
 - Open work and obligations → §Moves reflects next-session priorities (edit-gated, below).
 - Explicit user requests from this session → each one traceable to a task, unit, or a named §Moves bullet.
 
+After you write each new unit or observation, run `node <scripts>/lifecycle-detect.mjs <project> --stamp-created "<path>" --kind unit` as the very next command, so the edit guard treats the file as CORE's own write.
+
 When in doubt about one item, write the unit — the cost asymmetry favors capture. What you must NOT do is turn this into a store-wide sweep; `/process-memory` owns that.
 
 Record op `material-capture`.

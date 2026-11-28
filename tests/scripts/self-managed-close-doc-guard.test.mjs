@@ -111,6 +111,20 @@ test('finalize SKILL.md states the summary bound and the never-from-prior-summar
   assert.match(f, /Record op `session-summary`/, 'the summary op must be recorded under its real name');
 });
 
+test('finalize SKILL.md Step 2 names the creation-stamp command for new units and observations', () => {
+  const f = read('skills', 'finalize', 'SKILL.md');
+  const step2 = f.slice(f.indexOf('## Step 2'), f.indexOf('## Step 3'));
+  assert.match(step2, /lifecycle-detect\.mjs <project> --stamp-created "<path>" --kind unit/,
+    'material capture must stamp each new file so the edit guard does not hold it as no-baseline');
+});
+
+test('process-memory SKILL.md Step 0 names the creation-stamp command for new units and observations', () => {
+  const p = read('skills', 'process-memory', 'SKILL.md');
+  const step0 = p.slice(p.indexOf('## Step 0 '), p.indexOf('## Step 0.5'));
+  assert.match(step0, /lifecycle-detect\.mjs "<project>" --stamp-created "<path>" --kind unit/,
+    'the look-back capture must stamp each new file so the edit guard does not hold it as no-baseline');
+});
+
 test('finalize SKILL.md spells out the certify call and a record line for every op', () => {
   const f = read('skills', 'finalize', 'SKILL.md');
   assert.match(f, /close-pass\.mjs certify/, 'the manual close must certify its exact session receipt');
