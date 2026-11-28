@@ -590,8 +590,8 @@ export function stampFiles(projectDir, entries, { now, lock } = {}) {
  * the files read as having no baseline. This renames the keys that sit under an old root to the
  * same relative place under `projectDir`. Each stamp's hash, time and writer are kept exactly:
  * nothing is re-baselined, so an edit made before or after the move is still detected. A key
- * already present at the new path is left alone. Only the caller that has verified a move may
- * call this; a copied folder never does.
+ * already present at the new path is left alone. Only the caller that has judged the folder a move
+ * may call this; that judgment can be wrong for a whole-folder copy whose original was deleted.
  *
  * @param {string} projectDir the project root now
  * @param {string[]} oldRoots spellings of the root before the move
@@ -608,13 +608,17 @@ export function repointMovedCache(projectDir, oldRoots) {
   const peek = readProjectCache(root);
   if (peek.status === CACHE_ABSENT) return { status: 'nothing-to-do', count: 0 };
   if (peek.status !== CACHE_CLEAN) return { status: 'held', count: 0, reason: `cache-${peek.status}` };
+  const oldRootOf = (key) => olds.find((o) => { const r = relative(o, key); return r && !isAbsolute(r) && r !== '..' && !r.startsWith('..' + sep); });
+  // With no key under an old root there is nothing to carry, so the lock is not taken: a cache
+  // already carried must not read held while another writer holds it.
+  if (!Object.keys(peek.files).some(oldRootOf)) return { status: 'nothing-to-do', count: 0 };
   let count = 0;
   try {
     withFileLock(join(dirname(cachePath), '.state-cache.lock'), () => {
       const cache = readProjectCache(root);
       if (cache.status !== CACHE_CLEAN) return;
       for (const key of Object.keys(cache.files)) {
-        const old = olds.find((o) => { const r = relative(o, key); return r && !isAbsolute(r) && r !== '..' && !r.startsWith('..' + sep); });
+        const old = oldRootOf(key);
         if (!old) continue;
         const next = join(root, relative(old, key));
         if (!own(cache.files, next)) cache.files[next] = cache.files[key];

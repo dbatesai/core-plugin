@@ -60,7 +60,7 @@ import {
   writeSignedFile, writePinSigned, writeHeldSigned, readSignedFile, duringMigration, MIGRATING_MARKER, metricsStorageAllowed, otherProjectsNamingFolder, registryEntryPath, markMetricsEverExternal, MIGRATION_RECEIPT,
 } from './project-state.mjs';
 import { acquireFileLock, withAcquiredFileLock } from './file-lock.mjs';
-import { mutateIndex, mutateProjects } from './index-registry.mjs';
+import { mutateIndex, mutateProjects, stateEventLines } from './index-registry.mjs';
 import { assertSafeWorkspaceId, isSafeWorkspaceId, containedPath } from './trusted-home.mjs';
 import { STATE_DIRNAME, LEGACY_STATE_DIRNAME } from './state-dirname.mjs';
 import { ensureRealFolders, assertOrdinaryLeaf, gitSafeArgs, gitSafeEnv } from './store-ignores.mjs';
@@ -402,8 +402,11 @@ function copyTree(src, dest, recorded, stateDirs) {
  * A receipt is only a claim. `complete: true` says nothing about whether the files it
  * lists are there, and a destination it names is only safe to write to if it lies inside
  * this project's own state. So it is trusted only when this install signed it (a forged,
- * copied or git-tracked receipt reads as unsigned), every destination resolves inside the
- * state, and every listed file exists. Files are checked by existence, not hash: the
+ * copied or git-tracked receipt reads as unsigned), it names this project's folder as its
+ * `root`, every destination resolves inside the state, and every listed file exists. The root
+ * is compared canonically on both sides, so the same folder respelled by letter case on a
+ * case-insensitive disk matches; a receipt with no root, or one written for another folder,
+ * is refused even when it lists no files. Files are checked by existence, not hash: the
  * project's copies legitimately change after migration. Returns { ok, receipt, problems }.
  */
 function verifiedReceipt({ root, harness, coreDir, stateDirs }) {
@@ -413,11 +416,13 @@ function verifiedReceipt({ root, harness, coreDir, stateDirs }) {
   try { receipt = JSON.parse(raw); } catch { return { ok: false, problems: ['receipt is not valid JSON'] }; }
   if (!receipt || receipt.complete !== true) return { ok: false, receipt, problems: ['receipt does not say complete'] };
   if (!Array.isArray(receipt.files)) return { ok: false, receipt, problems: ['receipt has no file list'] };
+  const problems = [];
+  if (typeof receipt.root !== 'string') problems.push('receipt names no root');
+  else if (canonical(receipt.root) !== canonical(root)) problems.push(`receipt was written for another folder: ${receipt.root}`);
   // A receipt written before the state folder took its visible name lists destinations under the
   // older name; they are read as the same files in the renamed folder.
   const older = join(root, LEGACY_STATE_DIRNAME) + sep;
   receipt.files = receipt.files.map((f) => (f && typeof f.to === 'string' && f.to.startsWith(older) ? { ...f, to: join(root, STATE_DIRNAME, f.to.slice(older.length)) } : f));
-  const problems = [];
   for (const f of receipt.files) {
     if (!f || typeof f.to !== 'string') { problems.push('a receipt entry has no destination'); continue; }
     if (!stateDirs.some((d) => containedPath(d, f.to))) { problems.push(`destination outside this project's state: ${f.to}`); continue; }
@@ -529,6 +534,8 @@ function gitEntryAtOrAbove(root) {
 /**
  * Migrate one project root for one harness. Returns a summary:
  *   { status: 'migrated' | 'already-migrated' | 'nothing-to-migrate' | 'held' | 'lock-held', ... }
+ * plus `move_waiting: { code, file }` when the record step met a moved project whose carry failed.
+ * `opts.onEvent` receives the state events (a move noted or left incomplete) of its state writes.
  */
 export function applyMigration(opts = {}) {
   try { return duringMigration(() => applyMigrationInner(opts)); }
@@ -589,36 +596,40 @@ function currentMigrationCheck({ real, harness, coreDir, table }) {
     live: rec.live ?? null, superseded: rec.superseded || [], files: 0, released: rec.released ?? false, ...historyField(Array.isArray(rec.history) ? rec.history : []), fast: true };
 }
 
-function recordMigrationCheck({ real, harness, coreDir, result, inputs, now }) {
+/** Write the check record. Returns { code, file } when a moved project's carry failed on the way; otherwise nothing. */
+function recordMigrationCheck({ real, harness, coreDir, result, inputs, now, onEvent }) {
   // A root pointer kept because git could not say, or a release held on a sibling's damaged receipt,
   // is unresolved: every run re-inspects it and says so.
   if (!RECORDABLE.has(result.status) || result.metrics_held || result.root_pointer || result.release_held || !inputs) return;
   // Only a classification made from bytes that were all read is recorded.
   if (inputs.index_sha256 === 'unreadable' || inputs.path_entries.some((e) => e.manifest_sha256 === 'unreadable')) return;
   try {
-    const durable = stateDir({ root: real, harness, kind: 'durable', coreDir, forWrite: true });
+    const durable = stateDir({ root: real, harness, kind: 'durable', coreDir, forWrite: true, onEvent });
     writeSignedFile({ dir: durable.dir, name: CHECK_RECORD, coreDir, body: JSON.stringify({
       validation_version: CHECK_RECORD_VERSION,
       status: result.status, root: real, harness, live: result.live ?? null, superseded: result.superseded || [],
       released: result.released ?? false, history: result.history || [], checked_at: now.toISOString(), ...inputs,
     }, null, 2) + '\n' });
-  } catch { /* no record just means the next startup takes the full path */ }
+  } catch (e) {
+    // No record just means the next startup takes the full path; a carry that failed is the move waiting on that file.
+    if (e?.code === 'STATE_MOVE_CARRY_FAILED') return { code: e.code, file: e.file };
+  }
 }
 
 function applyMigrationInner(opts = {}) {
-  const { root, harness = detectStateHarness(), coreDir = defaultCoreDir(), table = { entries: {} }, now = new Date() } = opts;
+  const { root, harness = detectStateHarness(), coreDir = defaultCoreDir(), table = { entries: {} }, now = new Date(), onEvent } = opts;
   assertHarnessName(harness);
   const real = canonical(root);
   const fast = currentMigrationCheck({ real, harness, coreDir, table });
   if (fast) return fast;
   const seen = {};
-  const result = fullMigration({ root, harness, coreDir, table, now, seen });
+  const result = fullMigration({ root, harness, coreDir, table, now, seen, onEvent });
   if (typeof opts.beforeRecord === 'function') opts.beforeRecord();   // test seam: a change after the pass, before the record
-  recordMigrationCheck({ real, harness, coreDir, result, inputs: seen.inputs, now });
-  return result;
+  const waiting = recordMigrationCheck({ real, harness, coreDir, result, inputs: seen.inputs, now, onEvent });
+  return waiting ? { ...result, move_waiting: waiting } : result;
 }
 
-function fullMigration({ root, harness, coreDir, table, now, seen }) {
+function fullMigration({ root, harness, coreDir, table, now, seen, onEvent }) {
   assertHarnessName(harness);
   // The legacy store's own folder is checked before it is listed: a link there would make every
   // read below somebody else's files.
@@ -642,8 +653,8 @@ function fullMigration({ root, harness, coreDir, table, now, seen }) {
       return { status: held.length ? 'held' : 'nothing-to-migrate', root: real, harness, held: held.map((e) => ({ workspace_id: e.workspace_id, reason: e.reason })), ...historyField(history) };
     }
 
-    const durable = stateDir({ root: real, harness, kind: 'durable', coreDir, forWrite: true });
-    const hot = stateDir({ root: real, harness, kind: 'hot', coreDir, forWrite: true });
+    const durable = stateDir({ root: real, harness, kind: 'durable', coreDir, forWrite: true, onEvent });
+    const hot = stateDir({ root: real, harness, kind: 'hot', coreDir, forWrite: true, onEvent });
     const receiptFile = join(durable.dir, RECEIPT);
     let copies = [];
     let metricsHeld = null;
@@ -714,8 +725,8 @@ function fullMigration({ root, harness, coreDir, table, now, seen }) {
           // The legacy manifest is kept verbatim beside the live one, which is built from its fields.
           const to = join(target, name === 'workspace.json' ? LEGACY_MANIFEST : name);
           if (name === 'last-bootstrap.json') {
-            // A control file: carried over with its MAC so it verifies in the new layout.
-            writeSignedFile({ dir: target, name, body: readFileSync(from), coreDir, mode: 0o600 });
+            // A control file: carried over signed for this project's folder, so it verifies only here.
+            writeSignedFile({ dir: target, name, body: readFileSync(from), coreDir, mode: 0o600, root: real });
           } else {
             prepareDest([durable.dir, hot.dir], to);
             copyFileSync(from, to);
@@ -744,10 +755,13 @@ function fullMigration({ root, harness, coreDir, table, now, seen }) {
             // Recorded as history: the signed pin and this durable marker let the purge and the notice
             // name the folder. Neither routes writes; captured rows go to the project. A marker that
             // cannot be persisted stops completion (no receipt, old state not released, `.migrating`
-            // stays) so a later run resumes once the obstruction is cleared.
+            // stays) so a later run resumes once the obstruction is cleared. A moved project's carry
+            // that fails in the marker's own state write is the move's failure, not the marker's: it
+            // leaves unchanged, as it does from the other state writes here.
             try {
               markMetricsEverExternal({ projectDir: real, harness, home: homeDir, coreDir, folder: pinned });
             } catch (e) {
+              if (e?.code === 'STATE_MOVE_CARRY_FAILED') throw e;
               throw new LegacyStateError('METRICS_MARKER_UNPERSISTED', pinned, `carried metrics pin's redirect marker could not be written (${e && e.message})`);
             }
           } else if (metricsStorageAllowed(pinned, { projectDir: real, home: homeDir })) {
@@ -775,7 +789,7 @@ function fullMigration({ root, harness, coreDir, table, now, seen }) {
           if ([current?.[k], legacy?.[k], pointer?.[k]].includes(false)) switches[k] = false;
           else if (legacy?.[k] === true) switches[k] = true;
         }
-        updateManifest({ root: real, harness, coreDir, fields: { ...kept, ...switches, project_id: live.workspace_id, harness, migrated_from: live.workspace_id } });
+        updateManifest({ root: real, harness, coreDir, fields: { ...kept, ...switches, project_id: live.workspace_id, harness, migrated_from: live.workspace_id }, onEvent });
       }
 
       writeSignedFile({ dir: durable.dir, name: RECEIPT, coreDir, body: JSON.stringify({
@@ -859,7 +873,8 @@ function readRange(file, start) {
  * receipt: an append-only log (*.jsonl) whose recorded prefix is unchanged gets its new
  * tail appended to the in-project copy; anything else that changed or appeared is
  * copied to superseded/legacy-<date>/. The receipt is updated so a re-run is a no-op.
- * Returns { status, root, harness, appended: [...], superseded: [...] }.
+ * Returns { status, root, harness, appended: [...], superseded: [...] }. `opts.onEvent` receives
+ * the state events of its state write, as applyMigration's does.
  */
 export function checkLegacyDrift(opts = {}) {
   try { return checkLegacyDriftInner(opts); }
@@ -869,14 +884,14 @@ export function checkLegacyDrift(opts = {}) {
   }
 }
 
-function checkLegacyDriftInner({ root, harness = detectStateHarness(), coreDir = defaultCoreDir(), now = new Date() } = {}) {
+function checkLegacyDriftInner({ root, harness = detectStateHarness(), coreDir = defaultCoreDir(), now = new Date(), onEvent } = {}) {
   assertHarnessName(harness);
   const real = canonical(root);
   const durable = stateDir({ root: real, harness, kind: 'durable', coreDir });
   if (!durable) return { status: 'no-state', root: real, harness };
   const receiptFile = join(durable.dir, RECEIPT);
   if (!existsSync(receiptFile)) return { status: 'not-migrated', root: real, harness };
-  const hotDir = stateDir({ root: real, harness, kind: 'hot', coreDir, forWrite: true });
+  const hotDir = stateDir({ root: real, harness, kind: 'hot', coreDir, forWrite: true, onEvent });
   const checked = verifiedReceipt({ root: real, harness, coreDir, stateDirs: [durable.dir, hotDir.dir] });
   if (!checked.ok && !checked.receipt) return { status: 'receipt-unverified', root: real, harness, problems: checked.problems.slice(0, 10) };
   if (!checked.receipt.complete) return { status: 'not-migrated', root: real, harness };
@@ -1004,7 +1019,11 @@ if (isCliEntry(import.meta.url)) {
         const found = resolveProjectRoot(process.cwd(), { home: dirname(coreDir), coreDir });
         root = found.root || process.cwd();
       }
-      result = args.apply ? applyMigration({ root, harness, coreDir, table }) : checkLegacyDrift({ root, harness, coreDir });
+      // The state events print as `touch` prints them; an event several writes noted alike is listed once.
+      const seen = new Map();
+      const onEvent = (e) => { const lines = stateEventLines(e); seen.set(lines.join('\n'), lines); };
+      result = args.apply ? applyMigration({ root, harness, coreDir, table, onEvent }) : checkLegacyDrift({ root, harness, coreDir, onEvent });
+      if (seen.size) result = { ...result, events: [...seen.values()].flat() };
     } else {
       result = buildManifest({ coreDir, table, applyHarness: args.harness || null });
     }

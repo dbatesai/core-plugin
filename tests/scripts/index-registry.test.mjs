@@ -3,14 +3,18 @@ import assert from 'node:assert/strict';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, existsSync, rmSync, realpathSync, renameSync, cpSync,
 } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   registerProject, touchProject, readLastActive, defaultCoreDir, recordBootstrap, mutateProjects, readProjects, settleState,
 } from '../../plugins/core/skills/core/scripts/index-registry.mjs';
-import { writeStamp, readManifest, updateManifest } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { writeStamp, readManifest, updateManifest, stateDir, classifyStamp } from '../../plugins/core/skills/core/scripts/project-state.mjs';
+import { stampFile, projectCachePath } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
+import { withFileLock } from '../../plugins/core/skills/core/scripts/file-lock.mjs';
 
 const REGISTRY_CLI = fileURLToPath(new URL('../../plugins/core/skills/core/scripts/index-registry.mjs', import.meta.url));
 const H = 'claude-code';
@@ -181,6 +185,49 @@ test('CLI: register, list, touch, last-active, manifest, bootstrap', () => {
   } finally { s.cleanup(); }
 });
 
+test('CLI touch names an incomplete move and the step it waits on, then the step a finished move left behind', () => {
+  const s = sandbox();
+  try {
+    const { p, moved } = movedProject(s, 'Old', 'New');
+    const held = withFileLock(join(dirname(projectCachePath(moved)), '.state-cache.lock'), () => run(s.coreDir, ['touch', '--root', moved]));
+    assert.equal(held.status, 0, held.stderr);
+    assert.deepEqual(held.stdout.trim().split('\n').slice(1), [`state-move-incomplete (was ${p}) waiting on: cache (held: LOCK_HELD)`]);
+    const done = run(s.coreDir, ['touch', '--root', moved]);
+    assert.equal(done.status, 0, done.stderr);
+    assert.deepEqual(done.stdout.trim().split('\n').slice(1), [`state-moved (was ${p})`], 'a move with nothing left behind prints no permanent line');
+
+    const q = s.mk('Projects', 'Damaged');
+    registerProject(s.coreDir, q);
+    updateManifest({ root: q, harness: H, coreDir: s.coreDir, fields: { agent_name: 'Finch' } });
+    writeFileSync(join(q, 'notes.md'), 'n\n');
+    assert.equal(stampFile(q, join(q, 'notes.md'), 'h-notes', 'seed-writer').stamped, true, 'fixture: baseline seeded');
+    writeFileSync(projectCachePath(q), '{ not json');
+    const there = join(s.base, 'Projects', 'Damaged2');
+    renameSync(q, there);
+    registerProject(s.coreDir, there);
+    const left = run(s.coreDir, ['touch', '--root', there]);
+    assert.equal(left.status, 0, left.stderr);
+    assert.deepEqual(left.stdout.trim().split('\n').slice(1), [`state-moved (was ${q})`, '  permanent: cache (held: cache-corrupt)']);
+  } finally { s.cleanup(); }
+});
+
+test('control: touch on a project waiting on the move question refuses with the text readiness keys on', () => {
+  const s = sandbox();
+  try {
+    const gone = s.mk('Drive', 'Projects', 'P');
+    registerProject(s.coreDir, gone);
+    updateManifest({ root: gone, harness: H, coreDir: s.coreDir, fields: { agent_name: 'Plover' } });
+    const here = join(s.base, 'P');
+    renameSync(gone, here);
+    rmSync(join(s.base, 'Drive'), { recursive: true, force: true });
+    registerProject(s.coreDir, here);
+    const r = run(s.coreDir, ['touch', '--root', here]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /not stored: ask/);
+    assert.equal(r.stdout, '');
+  } finally { s.cleanup(); }
+});
+
 // THE LOST-UPDATE PROOF: concurrent writers through the scripted entrypoint, every
 // registration survives. A freehand read-modify-write would lose all but the last.
 test('race: 6 concurrent CLI registrations all land; no lost update, no torn file', async () => {
@@ -227,5 +274,77 @@ test('the bootstrap record is an atomic, owner-only write in the project state',
     const litter = readdirSync(join(p, '_core', H)).filter((n) => n.startsWith('.'));
     assert.deepEqual(litter, [], `atomic write left temp litter: ${litter.join(', ')}`);
     if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600, 'the bootstrap record is owner-only');
+  } finally { s.cleanup(); }
+});
+
+/** A registered project with a manifest and one baselined file, renamed to `to` and registered there. */
+function movedProject(s, from, to) {
+  const p = s.mk('Projects', from);
+  registerProject(s.coreDir, p);
+  updateManifest({ root: p, harness: H, coreDir: s.coreDir, fields: { agent_name: 'Plover' } });
+  writeFileSync(join(p, 'notes.md'), 'n\n');
+  assert.equal(stampFile(p, join(p, 'notes.md'), 'h-notes', 'seed-writer').stamped, true, 'fixture: baseline seeded');
+  const moved = join(s.base, 'Projects', to);
+  renameSync(p, moved);
+  registerProject(s.coreDir, moved);
+  return { p, moved };
+}
+
+/** A write-path state lookup while another session holds the file-baseline lock, so the move stays incomplete. */
+function writeWithCacheHeld(s, root) {
+  return withFileLock(join(dirname(projectCachePath(root)), '.state-cache.lock'), () => stateDir({ root, harness: H, coreDir: s.coreDir, forWrite: true }));
+}
+
+const registryFile = (s) => join(s.coreDir, 'projects.json');
+const fileId = (f) => { const st = statSync(f); return `${st.ino}:${st.mtimeMs}`; };
+
+test('stateDir(forWrite) on a moved project with the old row present moves the row once; a second call does not write projects.json; after a case-only rename, writing stops after the first call', () => {
+  const cases = [['Old', 'New']];
+  const probe = sandbox();
+  try {
+    const dir = probe.mk('CaseProbe');
+    if (existsSync(join(probe.base, 'caseprobe'))) cases.push(['Proj', 'proj']);
+    rmSync(dir, { recursive: true, force: true });
+  } finally { probe.cleanup(); }
+  for (const [from, to] of cases) {
+    const s = sandbox();
+    try {
+      const { p, moved } = movedProject(s, from, to);
+      const first = writeWithCacheHeld(s, moved);
+      assert.equal(first.status, 'moved-incomplete', `${from}->${to}`);
+      assert.equal(first.dir, join(moved, '_core', H));
+      assert.deepEqual(readProjects(s.coreDir).map((e) => [e.path, e.moved_from]), [[moved, p]], `${from}->${to}: the row follows the move`);
+      const written = fileId(registryFile(s));
+      const second = writeWithCacheHeld(s, moved);
+      assert.equal(second.status, 'moved-incomplete');
+      assert.equal(fileId(registryFile(s)), written, `${from}->${to}: the second call does not write projects.json`);
+    } finally { s.cleanup(); }
+  }
+});
+
+test('a recordMove that throws leaves the move incomplete, and the next call moves the row and writes the stamp', () => {
+  const s = sandbox();
+  try {
+    const { p, moved } = movedProject(s, 'Old', 'New');
+    const stamp = join(moved, '_core', H, 'stamp');
+    const stampBytes = readFileSync(stamp);
+    const original = fs.renameSync;
+    let hit = 0;
+    fs.renameSync = (from, to, ...rest) => {
+      if (to === registryFile(s) && !hit++) throw Object.assign(new Error('synthetic write failure'), { code: 'EIO' });
+      return original(from, to, ...rest);
+    };
+    syncBuiltinESMExports();
+    let first;
+    try { first = stateDir({ root: moved, harness: H, coreDir: s.coreDir, forWrite: true }); }
+    finally { fs.renameSync = original; syncBuiltinESMExports(); }
+    assert.equal(hit, 1, 'fixture: the registry write was reached');
+    assert.equal(first.status, 'moved-incomplete');
+    assert.deepEqual(readFileSync(stamp), stampBytes, 'the stamp still names the old folder');
+    assert.ok(readProjects(s.coreDir).some((e) => e.path === p), 'the old row is still there');
+    const next = stateDir({ root: moved, harness: H, coreDir: s.coreDir, forWrite: true });
+    assert.equal(next.status, 'moved');
+    assert.deepEqual(paths(s.coreDir), [moved]);
+    assert.equal(classifyStamp({ root: moved, harness: H, coreDir: s.coreDir }).status, 'verified');
   } finally { s.cleanup(); }
 });
