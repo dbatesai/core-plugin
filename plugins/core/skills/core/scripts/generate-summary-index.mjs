@@ -98,12 +98,18 @@ export function storeBoundaryProblem(storePath, { listing = false } = {}) {
     // Every cache file is CORE's own: an ordinary file with one name, or a folder. A link, a second
     // name elsewhere, or a pipe/device is refused before any reader opens it. Lock files are checked
     // by the lock itself, whose acquisition briefly gives a lock file a second name in this folder.
+    // A writer that replaces a cache file by rename while it is looked up leaves the lookup holding
+    // the replaced copy, which has no name left (nlink 0); the name is looked up again and what it
+    // holds now is judged.
     for (const e of entries) {
       const path = join(lib, e.name);
       if (e.isSymbolicLink()) return bad(path);
       if (e.isDirectory() || e.name.includes('.lock')) continue;
       let leaf;
-      try { leaf = lstatSync(path); } catch (err) { if (err?.code === 'ENOENT') continue; return unproven(path, err); }
+      try {
+        leaf = lstatSync(path);
+        for (let i = 0; leaf.nlink === 0 && i < 10; i++) leaf = lstatSync(path);
+      } catch (err) { if (err?.code === 'ENOENT') continue; return unproven(path, err); }
       if (!leaf.isFile() || leaf.nlink !== 1) return bad(path);
     }
   }

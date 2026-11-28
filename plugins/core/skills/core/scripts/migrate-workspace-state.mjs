@@ -53,17 +53,17 @@ import { existsSync, readdirSync, readFileSync, lstatSync, copyFileSync, statSyn
 import { dirname, join, relative, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { atomicWriteFileSync } from './fs-atomic.mjs';
+import { atomicWriteFileSync, lstatSettledSync } from './fs-atomic.mjs';
 import { isCliEntry } from './cli-entry.mjs';
 import {
-  canonical, defaultCoreDir, stateDir, updateManifest, detectStateHarness, assertHarnessName, resolveProjectRoot,
+  canonical, defaultCoreDir, stateDir, updateManifest, readManifest, readCaptureOptOuts, detectStateHarness, assertHarnessName, resolveProjectRoot,
   writeSignedFile, writePinSigned, writeHeldSigned, readSignedFile, duringMigration, MIGRATING_MARKER, metricsStorageAllowed, otherProjectsNamingFolder, registryEntryPath, markMetricsEverExternal, MIGRATION_RECEIPT,
 } from './project-state.mjs';
 import { acquireFileLock, withAcquiredFileLock } from './file-lock.mjs';
 import { mutateIndex, mutateProjects } from './index-registry.mjs';
 import { assertSafeWorkspaceId, isSafeWorkspaceId, containedPath } from './trusted-home.mjs';
 import { STATE_DIRNAME, LEGACY_STATE_DIRNAME } from './state-dirname.mjs';
-import { ensureRealFolders, assertOrdinaryLeaf } from './store-ignores.mjs';
+import { ensureRealFolders, assertOrdinaryLeaf, gitSafeArgs, gitSafeEnv } from './store-ignores.mjs';
 
 // Bookkeeping, not data: a folder holding only these has nothing worth migrating.
 const BOOKKEEPING = [/^\.DS_Store$/, /^last-active$/, /^last-bootstrap\.json$/, /\.lock(\.g\d+)?(\.done)?$/, /^visibility-canary\.json$/];
@@ -101,9 +101,12 @@ function legacyFolderState(path) {
   try { const st = lstatSync(path); return st.isDirectory() && !st.isSymbolicLink() ? 'folder' : 'other'; }
   catch (e) { return e.code === 'ENOENT' ? 'absent' : 'other'; }
 }
-/** 'file' (an ordinary single-named file), 'absent', or 'other' (a link, a second name, a FIFO, not examinable). */
+/**
+ * 'file' (an ordinary single-named file), 'absent', or 'other' (a link, a second name, a FIFO, not examinable).
+ * An older install still running may be replacing the file by rename, so the name is looked up again before it is judged.
+ */
 function legacyLeafState(path) {
-  try { const st = lstatSync(path); return st.isFile() && !st.isSymbolicLink() && st.nlink === 1 ? 'file' : 'other'; }
+  try { const st = lstatSettledSync(path); return st.isFile() && !st.isSymbolicLink() && st.nlink === 1 ? 'file' : 'other'; }
   catch (e) { return e.code === 'ENOENT' ? 'absent' : 'other'; }
 }
 function isRealFolder(path) { try { const st = lstatSync(path); return st.isDirectory() && !st.isSymbolicLink(); } catch { return false; } }
@@ -131,7 +134,7 @@ function listFiles(dir, { strict = false } = {}) {
     for (const n of names) {
       const p = join(d, n);
       let st;
-      try { st = lstatSync(p); }
+      try { st = lstatSettledSync(p); }
       catch (e) { if (strict) throw new LegacyStateError('LEGACY_UNREADABLE', p, `cannot stat (${e.code || e.message})`); continue; }
       if (strict && st.isSymbolicLink()) throw new LegacyStateError('LEGACY_SYMLINK', p, 'symlink inside the legacy workspace');
       // A file with a second name is the same bytes living somewhere else; a FIFO or device would
@@ -506,9 +509,9 @@ function withManifest(coreDir, table, applyHarness, mutate, real, unverified) {
  */
 function gitTracks(root, rel) {
   const named = Object.keys(process.env).some((k) => ['GIT_DIR', 'GIT_WORK_TREE'].includes(k.toUpperCase()));
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_')));
+  const env = gitSafeEnv(Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_'))));
   try {
-    execFileSync('git', ['-C', root, 'ls-files', '--error-unmatch', rel], { stdio: ['ignore', 'ignore', 'pipe'], timeout: 3000, env });
+    execFileSync('git', gitSafeArgs(['-C', root, 'ls-files', '--error-unmatch', rel]), { stdio: ['ignore', 'ignore', 'pipe'], timeout: 3000, env });
     return true;
   } catch (e) {
     if (e?.status === 1) return false;
@@ -755,15 +758,24 @@ function fullMigration({ root, harness, coreDir, table, now, seen }) {
         }
       }
 
-      // The migrated manifest keeps the old workspace id as project_id (export
-      // pseudonym continuity) and the pointer's opt-outs.
+      // The migrated manifest keeps the old workspace id as project_id (export pseudonym
+      // continuity). Each capture switch is decided from three inputs: the manifest already in the
+      // project (read as updateManifest reads it: verified in full, or only its opt-outs when it
+      // does not verify), the legacy manifest, and the root pointer. A `false` from any of them
+      // wins. A `true` carries only from the legacy manifest, and only when no input says false;
+      // the pointer is unsigned, so it can switch capture off, never on. With no input setting a
+      // switch, the manifest keeps what it had.
       const pointer = readJson(join(real, 'workspace.json'), {});
-      const carry = {};
-      for (const k of ['metrics_enabled', 'turn_capture']) if (typeof pointer[k] === 'boolean') carry[k] = pointer[k];
       if (live) {
         const legacy = readJson(join(coreDir, 'workspaces', live.workspace_id, 'workspace.json'), {});
-        const { workspace_id: _id, path: _path, project_path: _pp, ...kept } = legacy && typeof legacy === 'object' ? legacy : {};
-        updateManifest({ root: real, harness, coreDir, fields: { ...kept, ...carry, project_id: live.workspace_id, harness, migrated_from: live.workspace_id } });
+        const { workspace_id: _id, path: _path, project_path: _pp, metrics_enabled: _me, turn_capture: _tc, ...kept } = legacy && typeof legacy === 'object' ? legacy : {};
+        const current = readManifest({ root: real, harness, coreDir }) ?? readCaptureOptOuts(join(durable.dir, 'workspace.json'));
+        const switches = {};
+        for (const k of ['metrics_enabled', 'turn_capture']) {
+          if ([current?.[k], legacy?.[k], pointer?.[k]].includes(false)) switches[k] = false;
+          else if (legacy?.[k] === true) switches[k] = true;
+        }
+        updateManifest({ root: real, harness, coreDir, fields: { ...kept, ...switches, project_id: live.workspace_id, harness, migrated_from: live.workspace_id } });
       }
 
       writeSignedFile({ dir: durable.dir, name: RECEIPT, coreDir, body: JSON.stringify({

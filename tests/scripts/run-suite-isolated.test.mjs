@@ -3,14 +3,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, chmodSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, chmodSync, rmSync, mkdtempSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isRunnerHome } from '../helpers/disposable-home.mjs';
 import { fileURLToPath } from 'node:url';
 
 const RUNNER = fileURLToPath(new URL('../../scripts/release/run-suite-isolated.mjs', import.meta.url));
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const FIX = (n) => `tests/isolated-controls/${n}.control.mjs`;
-const run = (file) => spawnSync(process.execPath, [RUNNER, file], { cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '', CORE_TEST_ACCOUNT_HOME: '', NODE_TEST_CONTEXT: undefined } });
+const run = (file, extra = {}) => spawnSync(process.execPath, [RUNNER, file], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '', CORE_TEST_ACCOUNT_HOME: '', NODE_TEST_CONTEXT: undefined, ...extra } });
 const skip = process.platform === 'win32' || (process.getuid && process.getuid() === 0);
 
 test('a test that writes into the protected ~/.core fails the run, with EACCES before any file exists', { skip }, () => {
@@ -29,6 +31,75 @@ test('a test that writes only to the shared test root passes, and the controls r
 test('a spawned node process resolves the same protected account home, so a stray write there is refused too', { skip }, () => {
   const r = run(FIX('child-stray-write'));
   assert.equal(r.status, 0, r.stdout + r.stderr);   // the fixture asserts the child got EACCES
+});
+
+// The home the runner is started from is a sentinel folder made here, standing in for the account home, so no
+// case (a runner that stops setting HOME or USERPROFILE included) can reach the real one. Every folder these tests
+// list or remove is one they made under the temp root.
+function withOuterHome(fn) {
+  const outer = realpathSync(mkdtempSync(join(tmpdir(), 'core-runner-outer-home-')));
+  try { return fn(outer); } finally { rmSync(outer, { recursive: true, force: true }); }
+}
+
+test('HOME, USERPROFILE and os.homedir() name the disposable home in a test and in a process it spawns, never the home the runner started from', { skip }, () => {
+  withOuterHome((outer) => {
+    const r = run(FIX('home-env'), { HOME: outer, USERPROFILE: outer });
+    assert.deepEqual(readdirSync(outer), [], 'nothing was written through the home the runner started from');
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /controls passed/);
+    assert.match(r.stdout, /\bpass 1$/m, 'the fixture ran and passed');
+    assert.doesNotMatch(r.stdout + r.stderr, /refused before any write/);
+  });
+});
+
+// The negative control for that fixture, run without the runner: with HOME or USERPROFILE naming the sentinel
+// instead of the disposable home, it exits nonzero with its refusal and writes nothing in either folder.
+test('the home-env fixture refuses before any write when HOME or USERPROFILE is not the disposable home', { skip }, () => {
+  withOuterHome((outer) => {
+    const fake = realpathSync(mkdtempSync(join(tmpdir(), 'core-suite-home-')));   // runner-shaped, so the fixture reaches the HOME check
+    try {
+      for (const [key, homes] of [['HOME', { HOME: outer, USERPROFILE: fake }], ['USERPROFILE', { HOME: fake, USERPROFILE: outer }]]) {
+        const r = spawnSync(process.execPath, ['--test', FIX('home-env')], { cwd: ROOT, encoding: 'utf8',
+          env: { ...process.env, NODE_OPTIONS: '', NODE_TEST_CONTEXT: undefined, CORE_TEST_ACCOUNT_HOME: fake, ...homes } });
+        assert.notEqual(r.status, 0, `${key}: the fixture passed with ${key} outside the disposable home`);
+        assert.match(r.stdout + r.stderr, new RegExp(`refused before any write: ${key} is `), key);
+        assert.deepEqual(readdirSync(outer), [], `${key}: nothing in the sentinel`);
+        assert.deepEqual(readdirSync(fake), [], `${key}: nothing in the disposable home either`);
+      }
+    } finally { rmSync(fake, { recursive: true, force: true }); }
+  });
+});
+
+// The spawned process runs the same guard. Under the runner the test process passes it; a preload, keyed to the
+// fixture's own spawned source, then points that one process's HOME and USERPROFILE at a second sentinel, so only
+// the spawned process's guard can refuse. The fixture has no switch for this.
+test('the process the home-env fixture spawns refuses on its own when only its HOME is not the disposable home', { skip }, () => {
+  withOuterHome((outer) => {
+    const childHome = realpathSync(mkdtempSync(join(tmpdir(), 'core-runner-child-home-')));
+    try {
+      // Keyed to the source after -e, not any argument: the test runner can pass this preload's own text on in execArgv.
+      const preload = `const a = process.execArgv; const i = a.indexOf('-e'); if (i >= 0 && String(a[i + 1]).includes("guardThenWrite('child'")) { process.env.HOME = ${JSON.stringify(childHome)}; process.env.USERPROFILE = ${JSON.stringify(childHome)}; }`;
+      const r = run(FIX('home-env'), { HOME: outer, USERPROFILE: outer, NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}` });
+      assert.deepEqual(readdirSync(childHome), [], 'nothing was written through the spawned process\'s home');
+      assert.deepEqual(readdirSync(outer), [], 'nothing was written through the home the runner started from');
+      assert.notEqual(r.status, 0, r.stdout + r.stderr);
+      assert.match(r.stdout + r.stderr, /home-env control \(child\): refused before any write: HOME is /);
+      assert.doesNotMatch(r.stdout + r.stderr, /\(test\): refused/, 'the test process passed its own guard');
+    } finally { rmSync(childHome, { recursive: true, force: true }); }
+  });
+});
+
+// CORE_TEST_ACCOUNT_HOME must be a folder the runner made. A sentinel whose name does not match the runner's
+// disposable-home pattern, named by all three variables, is refused before any write.
+test('the home-env fixture refuses a CORE_TEST_ACCOUNT_HOME the runner did not make, even when HOME and USERPROFILE agree with it', { skip }, () => {
+  withOuterHome((outer) => {
+    assert.equal(isRunnerHome(outer), false, 'the sentinel does not pass for a runner home');
+    const r = spawnSync(process.execPath, ['--test', FIX('home-env')], { cwd: ROOT, encoding: 'utf8',
+      env: { ...process.env, NODE_OPTIONS: '', NODE_TEST_CONTEXT: undefined, CORE_TEST_ACCOUNT_HOME: outer, HOME: outer, USERPROFILE: outer } });
+    assert.deepEqual(readdirSync(outer), [], 'nothing in the sentinel');
+    assert.notEqual(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout + r.stderr, /home-env control \(test\): refused before any write: CORE_TEST_ACCOUNT_HOME \(.*\) is not a disposable home the runner made/);
+  });
 });
 
 // Source-level guards for two Windows-only defects; the behavioral proof is a run of the runner on Windows.
@@ -141,7 +212,6 @@ test('the runner process reports a failed restore and a failed removal, names th
 
 // The test that removes a leftover home trusts only a folder the runner itself would have made.
 import { mkdtempSync as mk, mkdirSync as mkd, symlinkSync as sym, writeFileSync as wf } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { symlinkCapable } from './trusted-test-tmp.mjs';
 
 test('isRunnerHome accepts a runner-shaped folder in the temp root and refuses lookalikes', () => {

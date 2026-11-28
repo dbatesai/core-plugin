@@ -29,7 +29,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import { execFileSync } from 'node:child_process';
 import { atomicWriteFileSync } from './fs-atomic.mjs';
 import { withFileLock, acquireFileLock, withAcquiredFileLock } from './file-lock.mjs';
-import { ensureRealFolders } from './store-ignores.mjs';
+import { ensureRealFolders, gitEnv, gitSafeArgs } from './store-ignores.mjs';
 import { mapProjectPathToSlug } from './project-slug.mjs';
 import { requireTrustedHome, containedPath } from './trusted-home.mjs';
 import { registerProject } from './index-registry.mjs';
@@ -657,13 +657,10 @@ export function trackedProjectFiles(root, prefix) {
   if (typeof prefix !== 'string' || !prefix.endsWith('/') || prefix.startsWith('/') || prefix.split('/').some(p => p === '..' || p === '.')) return UNKNOWN_TRACKED;
   try {
     if (!gitIndexFile(root)) return new Set();
-    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
-    env.GIT_CONFIG_NOSYSTEM = '1';
-    env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
     // Without --full-name, ls-files prints paths relative to -C, so a project nested
     // inside a larger repo still lists as `_core/<harness>/<name>`.
-    const out = execFileSync('git', ['-C', root, 'ls-files', '-z', '--', prefix], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, env,
+    const out = execFileSync('git', gitSafeArgs(['-C', root, 'ls-files', '-z', '--', prefix]), {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, env: gitEnv(),
     });
     return new Set(out.split('\0').filter(Boolean).filter((n) => n.startsWith(prefix)).map((n) => n.slice(prefix.length)));
   } catch {

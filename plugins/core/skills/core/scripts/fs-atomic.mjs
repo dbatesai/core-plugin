@@ -31,10 +31,22 @@
  * The script ships with the plugin by convention. The plugin ships .mjs (Node.js) only.
  */
 
-import { writeFileSync, renameSync, unlinkSync } from 'node:fs';
+import { writeFileSync, renameSync, unlinkSync, lstatSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 
 let _counter = 0;
+
+/**
+ * lstatSync for a name another process may be replacing by rename or removing. A lookup that lands
+ * between the other process finding the name and changing it can return the copy that just lost
+ * its name (nlink 0); the name is looked up again, up to ten times, and what it holds then is
+ * returned. A name that is gone throws ENOENT, as lstatSync does.
+ */
+export function lstatSettledSync(path) {
+  let st = lstatSync(path);
+  for (let i = 0; st.nlink === 0 && i < 10; i++) st = lstatSync(path);
+  return st;
+}
 
 export const RENAME_RETRIES = 3;
 export const RENAME_RETRY_DELAY_MS = 50;

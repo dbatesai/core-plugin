@@ -33,6 +33,7 @@ import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { producerIdentity as manifestIdentity } from './metrics-check.mjs';
+import { gitFilterOffArgs, gitSafeArgs, gitSafeEnv } from './store-ignores.mjs';
 
 const _moduleDir = dirname(fileURLToPath(import.meta.url));
 const _moduleFile = 'artifact-provenance.mjs';
@@ -44,15 +45,22 @@ const _pluginRootFromModule = (dir) => join(dir, '..', '..', '..');
 
 /**
  * True when the plugin source tree under `pluginRoot` has ANY tracked, staged,
- * or untracked change (i.e. `git status --porcelain` on it is non-empty).
+ * or untracked change (i.e. `git status --porcelain` on it is non-empty); a
+ * submodule counts as changed when its checked-out commit differs from the
+ * recorded one, not for changes inside its own worktree.
  * `git -C dir` runs in the module's real checkout; the pathspec scopes the
- * status to the plugin root. Exported for direct testing against controlled
- * git fixtures. Throws only for the caller to treat as "cannot determine" —
- * truthfulProducerIdentity converts any failure into fail-closed.
+ * status to the plugin root. Status hashes files whose stat data changed, which
+ * runs the repository's filter drivers, so they are blanked (gitFilterOffArgs);
+ * --ignore-submodules=dirty keeps git from starting a status inside each
+ * submodule, whose own config those settings do not cover. Exported for direct
+ * testing against controlled git fixtures. Throws only for the caller to treat
+ * as "cannot determine" — truthfulProducerIdentity converts any failure into
+ * fail-closed.
  */
 export function pluginTreeDirty(dir, pluginRoot) {
-  const out = execFileSync('git', ['-C', dir, '--no-optional-locks', 'status', '--porcelain', '--', pluginRoot],
-    { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' });
+  const env = gitSafeEnv();
+  const out = execFileSync('git', gitSafeArgs([...gitFilterOffArgs(dir, env), '-C', dir, '--no-optional-locks', 'status', '--porcelain', '--ignore-submodules=dirty', '--', pluginRoot]),
+    { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', env });
   return out.trim().length > 0;
 }
 
@@ -66,12 +74,12 @@ export function truthfulProducerIdentity(scriptName) {
   let realDir;
   try { realDir = realpathSync(_moduleDir); } catch { realDir = _moduleDir; }
   try {
-    const head = execFileSync('git', ['-C', realDir, 'rev-parse', 'HEAD'],
-      { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).trim();
+    const head = execFileSync('git', gitSafeArgs(['-C', realDir, 'rev-parse', 'HEAD']),
+      { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', env: gitSafeEnv() }).trim();
     // Provenance guard: the HEAD SHA describes this tree only if this module
     // is tracked in that repo.
-    execFileSync('git', ['-C', realDir, 'ls-files', '--error-unmatch', join(realDir, _moduleFile)],
-      { stdio: 'ignore' });
+    execFileSync('git', gitSafeArgs(['-C', realDir, 'ls-files', '--error-unmatch', join(realDir, _moduleFile)]),
+      { stdio: 'ignore', env: gitSafeEnv() });
     // Dirty-tree guard: HEAD names the committed bytes; if the
     // plugin tree has any relevant modification the executing bytes differ, so
     // fail closed rather than stamp a commit the bytes don't match.

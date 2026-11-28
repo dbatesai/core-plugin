@@ -5,7 +5,7 @@
  *   node scripts/release/run-suite-isolated.mjs [test files...]     (default: tests/scripts/*.test.mjs)
  *
  * Controls, run before the suite and fatal if any fails:
- *   1. a process under the preload resolves the disposable home, not the real one;
+ *   1. a process under the preload resolves the disposable home, not the real one, from the account record and os.homedir();
  *   2. creating a new entry in the protected ~/.core is refused (EACCES/EPERM) and nothing appears;
  *   3. the positive control: the shared test root inside it (.test-tmp) still takes writes.
  * After the suite, ~/.core must hold exactly the seed plus whatever is under .test-tmp.
@@ -38,8 +38,10 @@ function protect(dir) {
   return denyWithCompensation(spawnSync, dir, account, rights);
 }
 
+// The preload answers os.userInfo(); HOME and USERPROFILE (what os.homedir(), git and other tools read) name the same home.
+const homeEnv = (home) => ({ CORE_TEST_ACCOUNT_HOME: home, HOME: home, USERPROFILE: home });
 const probe = (home, code) => spawnSync(process.execPath, ['--import', PRELOAD_URL, '--input-type=module', '-e', code],
-  { encoding: 'utf8', env: { ...inherited, CORE_TEST_ACCOUNT_HOME: home, NODE_OPTIONS: '' } });
+  { encoding: 'utf8', env: { ...inherited, ...homeEnv(home), NODE_OPTIONS: '' } });
 
 const tests = process.argv.slice(2);
 const files = tests.length ? tests : readdirSync(join(ROOT, 'tests', 'scripts')).filter((n) => n.endsWith('.test.mjs')).sort().map((n) => join('tests', 'scripts', n));
@@ -54,8 +56,9 @@ try {
   restore = protect(core);
 
   // 1. resolved account
-  const who = probe(home, "import os from 'node:os'; console.log(os.userInfo().homedir)");
-  if (who.stdout.trim() !== home) { fail(`control 1: the preload resolved ${who.stdout.trim() || '(nothing)'} instead of ${home}`); throw STOP; }
+  const who = probe(home, "import os from 'node:os'; console.log(JSON.stringify([os.userInfo().homedir, os.homedir()]))");
+  const seen = (() => { try { return JSON.parse(who.stdout); } catch { return []; } })();
+  if (seen.length !== 2 || seen.some((h) => h !== home)) { fail(`control 1: the account home and os.homedir() resolved ${who.stdout.trim() || '(nothing)'} instead of ${home}`); throw STOP; }
   // 2. a write attempt is refused before mutation
   const denied = probe(home, `import {writeFileSync} from 'node:fs'; try { writeFileSync(${JSON.stringify(join(core, 'stray.txt'))}, 'x'); console.log('WROTE'); } catch (e) { console.log(e.code); }`);
   const code = denied.stdout.trim();
@@ -82,7 +85,7 @@ try {
 
   // NODE_OPTIONS carries the preload into every node process a test spawns (hooks, CLIs), not just the test files.
     const run = spawnSync(process.execPath, ['--test', ...files], { cwd: ROOT, stdio: 'inherit',
-    env: { ...inherited, CORE_TEST_ACCOUNT_HOME: home, NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import ${PRELOAD_URL}`.trim() } });
+    env: { ...inherited, ...homeEnv(home), NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import ${PRELOAD_URL}`.trim() } });
   if (run.status !== 0) process.exitCode = run.status || 1;   // assigned first: nothing below can lose the suite's own result
   const stuck = restore(); restore = () => null;
   if (stuck) fail(stuck);

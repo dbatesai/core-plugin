@@ -12,7 +12,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileS
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { STATE_DIRNAME } from './state-dirname.mjs';
-import { renameWithRetrySync } from './fs-atomic.mjs';
+import { renameWithRetrySync, lstatSettledSync } from './fs-atomic.mjs';
 
 const HEADER = '# Written by CORE: its own working files in this folder, never project content.\n';
 // The names CORE actually writes for each rule: git is asked about these, so an exact exception a
@@ -54,7 +54,40 @@ export function folderChain(root, rel) {
 }
 
 const refuse = (code, why) => { throw Object.assign(new Error(`cache folder refused: ${why}`), { code }); };
-const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_'))), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' });
+const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
+/**
+ * Arguments for a git spawn, led by three settings that override the repository's own config: no
+ * file-system monitor command (core.fsmonitor), no hooks folder (core.hooksPath), and no untracked
+ * cache (core.untrackedCache). core.hooksPath stops hooks kept as files only; hooks defined in config
+ * (hook.<name>.event and hook.<name>.command) still run, so a call that fires a hook event turns them
+ * off itself: the collab files probe's dry-run push passes --no-verify. The other calls fire no hook
+ * event; each status call runs with --no-optional-locks, so it never writes the index. Every git spawn
+ * in the plugin builds its arguments here; a call that compares worktree files with the index also
+ * takes gitFilterOffArgs. Any other setting in the repository's config still applies.
+ */
+export const gitSafeArgs = (args) => ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NULL_DEVICE}`, '-c', 'core.untrackedCache=false', ...args];
+/**
+ * `-c` settings that blank every filter driver the config for `dir` names (clean, smudge and process
+ * commands empty, required false), for a git call that compares worktree files with the index: that
+ * compare runs a driver's clean or process command on any file whose stat data changed. The names are
+ * read with `git config` under `env`, which must be the environment the call itself gets so both read
+ * the same config files; reading config runs nothing. Throws when the names cannot be read, or when a
+ * name holds `=` and so cannot be written as a `-c` key.
+ */
+export function gitFilterOffArgs(dir, env = process.env) {
+  const r = spawnSync('git', gitSafeArgs(['-C', dir, 'config', '-z', '--name-only', '--get-regexp', '^filter\\.']), { encoding: 'utf8', timeout: 5000, env });
+  if (r.status === 1) return [];   // no filter.* keys
+  if (r.status !== 0) throw new Error(`git config could not list filter drivers: ${r.status ?? r.error?.code ?? 'failed'}`);
+  const names = new Set(r.stdout.split('\0').map((key) => key.slice('filter.'.length, key.lastIndexOf('.'))).filter(Boolean));
+  return [...names].flatMap((name) => {
+    if (name.includes('=')) throw new Error(`filter driver name cannot be passed to git -c: ${JSON.stringify(name)}`);
+    return ['clean=', 'smudge=', 'process=', 'required=false'].flatMap((setting) => ['-c', `filter.${name}.${setting}`]);
+  });
+}
+/** `env` with the system git config switched off; every other variable is passed as given. */
+export const gitSafeEnv = (env = process.env) => ({ ...env, GIT_CONFIG_NOSYSTEM: '1' });
+/** The process environment without inherited GIT_* settings, and with system and global git config switched off. */
+export const gitEnv = () => ({ ...gitSafeEnv(Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_')))), GIT_CONFIG_GLOBAL: NULL_DEVICE });
 
 /**
  * The cache folder `_memories/_lib`, ready for a first write, judged from inside the project folder only.
@@ -94,10 +127,13 @@ export function ensureRealFolders(base, rel, options) {
   return join(base, ...parts);
 }
 
-/** A file about to be written is either absent or an ordinary single-named file; a link or anything else throws FILE_UNSAFE. */
+/**
+ * A file about to be written is either absent or an ordinary single-named file; a link or anything else throws FILE_UNSAFE.
+ * A name another process is replacing or removing is looked up again before it is judged.
+ */
 export function assertOrdinaryLeaf(path) {
   let st;
-  try { st = lstatSync(path); } catch (e) { if (e.code === 'ENOENT') return; throw Object.assign(new Error(`file refused: could not be examined (${e.code})`), { code: 'FILE_UNSAFE' }); }
+  try { st = lstatSettledSync(path); } catch (e) { if (e.code === 'ENOENT') return; throw Object.assign(new Error(`file refused: could not be examined (${e.code})`), { code: 'FILE_UNSAFE' }); }
   if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) throw Object.assign(new Error('file refused: a link, a second name or not a regular file'), { code: 'FILE_UNSAFE' });
 }
 
@@ -123,7 +159,9 @@ export function ensureLibDir(projectRoot) {
   else if (state !== 'real') refuse('cache-folder-unsafe', state);
   const ignore = join(lib, '.gitignore');
   let st = null;
-  try { st = lstatSync(ignore); } catch (e) { if (e.code !== 'ENOENT') refuse('cache-ignore-unsafe', `ignore file could not be examined (${e.code})`); }
+  // Racing first writers each publish the ignore file by rename, so its name is looked up again
+  // when a lookup lands on a copy another writer just replaced.
+  try { st = lstatSettledSync(ignore); } catch (e) { if (e.code !== 'ENOENT') refuse('cache-ignore-unsafe', `ignore file could not be examined (${e.code})`); }
   if (!st) {
     // Written whole under a name _memories already ignores, then renamed into place: a concurrent process never finds the
     // ignore file half-written, and nothing is ever written into _lib before its ignore file exists. Racing writers put down
@@ -131,7 +169,7 @@ export function ensureLibDir(projectRoot) {
     const tmp = join(projectRoot, '_memories', `.lib-ignore.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`);
     writeFileSync(tmp, HEADER + '*\n', { flag: 'wx', mode: 0o600 });
     publishWhole(tmp, ignore);
-    st = lstatSync(ignore);
+    st = lstatSettledSync(ignore);
   }
   if (st) {
     if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) refuse('cache-ignore-unsafe', 'its ignore file is a link, a second name or not a file');
@@ -142,7 +180,7 @@ export function ensureLibDir(projectRoot) {
   if (repo === 'unknown') refuse('cache-tracking-unknown', 'the project\'s .git could not be examined');
   // A .git that is a link or a pointer file keeps its repository outside the project: not consulted (stated limit).
   if (repo === 'yes') {
-    const r = spawnSync('git', ['-C', projectRoot, 'ls-files', '-z', '--', '_memories/_lib/'], { encoding: 'utf8', timeout: 3000, env: { ...gitEnv(), GIT_CEILING_DIRECTORIES: dirname(projectRoot) } });
+    const r = spawnSync('git', gitSafeArgs(['-C', projectRoot, 'ls-files', '-z', '--', '_memories/_lib/']), { encoding: 'utf8', timeout: 3000, env: { ...gitEnv(), GIT_CEILING_DIRECTORIES: dirname(projectRoot) } });
     if (r.status !== 0) refuse('cache-tracking-unknown', 'git could not say whether it is tracked');
     if (r.stdout.split('\0').some((n) => n && n !== '_memories/_lib/.gitignore')) refuse('cache-tracked', 'git tracks files in it');
   }
@@ -175,7 +213,7 @@ function visibleToGit(root, rel, dir, rules) {
   if (repo === 'unknown') return ['(could not check: the project\'s .git could not be examined)'];
   let text;
   try {
-    const st = lstatSync(join(dir, '.gitignore'));
+    const st = lstatSettledSync(join(dir, '.gitignore'));   // an editor or git may be replacing it
     if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) return ['(its .gitignore is a link, a second name or not a file, so git does not use it as written)'];
     text = readFileSync(join(dir, '.gitignore'), 'utf8');   // the one read; everything below uses it
   } catch (e) { return [`(could not check: ${e.code})`]; }
@@ -195,7 +233,7 @@ function visibleToGit(root, rel, dir, rules) {
   // has CORE's own wildcard rule and re-includes nothing; anything else is said, not assumed.
   const reincludes = lines.some((l) => l.startsWith('!') && !rules.includes(l));
   const unproven = positives.filter((rule) => rule.includes('*') && (reincludes || !lines.includes(rule)));
-  const r = spawnSync('git', ['-C', root, 'check-ignore', '--no-index', '-z', '--stdin'], {
+  const r = spawnSync('git', gitSafeArgs(['-C', root, 'check-ignore', '--no-index', '-z', '--stdin']), {
     input: samples.map(([, p]) => p).join('\0') + '\0', encoding: 'utf8', timeout: 3000,
     env: { ...gitEnv(), GIT_CEILING_DIRECTORIES: dirname(root) },
   });
@@ -242,7 +280,7 @@ export function trackedGenerated(projectRoot, families = [...STORE_IGNORES, ...P
   const repo = ownRepository(projectRoot);
   if (repo === 'no') return [];
   if (repo !== 'yes') return [`tracked files were not checked: the project's .git ${repo === 'elsewhere' ? 'is a link or pointer file' : 'could not be examined'}`];
-  const r = spawnSync('git', ['-C', projectRoot, 'ls-files', '-z', '--', ...families.map(([rel]) => `${rel}/`)], { encoding: 'utf8', timeout: 3000, env: { ...gitEnv(), GIT_CEILING_DIRECTORIES: dirname(projectRoot) } });
+  const r = spawnSync('git', gitSafeArgs(['-C', projectRoot, 'ls-files', '-z', '--', ...families.map(([rel]) => `${rel}/`)]), { encoding: 'utf8', timeout: 3000, env: { ...gitEnv(), GIT_CEILING_DIRECTORIES: dirname(projectRoot) } });
   if (r.status !== 0) return [`tracked files were not checked: git ${r.status ?? r.error?.code ?? 'failed'}`];
   const out = [];
   for (const path of r.stdout.split('\0').filter(Boolean)) {

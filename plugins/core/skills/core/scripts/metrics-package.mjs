@@ -58,7 +58,7 @@ import { assertStoreBoundary } from './generate-summary-index.mjs';
 import { trustedMetricsDir } from './log-event.mjs';
 import { projectRootFor, detectStateHarness, readManifest, readRegisteredRoots, registryEntryPath } from './project-state.mjs';
 import { aggregateCalibration } from './calibrate-classifier.mjs';
-import { folderChain } from './store-ignores.mjs';
+import { folderChain, gitSafeArgs, gitSafeEnv } from './store-ignores.mjs';
 
 export const SCHEMA_VERSION = '1.0.0';
 const SALT_FILE = 'salt';
@@ -1534,7 +1534,7 @@ export function runPackage(argv, { homeOverride } = {}) {
     const isInstalledCache = /[\\/]plugins[\\/]cache[\\/]/.test(scriptDir);
     const out = { ran_from: isInstalledCache ? 'installed-cache' : 'source-tree', source_sha: null };
     if (!isInstalledCache) {
-      const r = spawnSync('git', ['-C', scriptDir, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 10_000 });
+      const r = spawnSync('git', gitSafeArgs(['-C', scriptDir, 'rev-parse', 'HEAD']), { encoding: 'utf8', timeout: 10_000, env: gitSafeEnv() });
       if (r.status === 0) out.source_sha = (r.stdout || '').trim().slice(0, 12) || null;
     }
     return out;
