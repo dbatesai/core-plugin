@@ -44,7 +44,7 @@ import { readFileSync, writeFileSync, existsSync, statSync, realpathSync } from 
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isCliEntry } from '../scripts/cli-entry.mjs';
-import { resolveRegisteredRoot } from '../scripts/close-pass.mjs';
+import { resolveRegisteredRoot } from '../scripts/registered-root.mjs';
 import { buildRetrievalTrace } from '../scripts/retrieve-context.mjs';
 import { recordRetrievalEvent } from '../scripts/record-retrieval-event.mjs';
 import { metricsEnabled } from '../scripts/log-event.mjs';

@@ -43,7 +43,7 @@ today, with no core change:
   `external-sources/source-registration-framework.md §4` gets graduated by `/process-memory`,
   and can pre-flight its output mechanically with `scripts/check-inbox.mjs`.
 - **Metrics capture passthrough** — extra event fields and new `query_shape` values ride
-  through `log-event.mjs` untouched (§3).
+  through `event-log.mjs` untouched (§3).
 - **Additive detectors** — new Layer-2 passes over the captured record, alongside
   `metrics-detectors.mjs`.
 - **Saved agent compositions** under `<project>/_core/_agent/agents/`.
@@ -105,7 +105,7 @@ honor it.
 The observability layer (Phases 0–3) extends the same way. An overlay adds its own metrics
 **without a core change** along three seams:
 
-- **Capture is passthrough-extensible.** `log-event.mjs` and the retrieval-event producer spread
+- **Capture is passthrough-extensible.** `event-log.mjs` (also re-exported by `log-event.mjs`) and the retrieval-event producer spread
   arbitrary fields (`{ ts, ...event }` / `{ ...event, ... }`). An overlay emits its own event
   fields and its own `query_shape` values; analyzers bucket unknown `query_shape` values as
   `other` and never choke. Zero core change.

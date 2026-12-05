@@ -377,7 +377,7 @@ Detail in `references/retrieval.md`.
 
 Every Tier 1+ retrieval event writes one JSONL line to `<project>/_sessions/<YYYY-MM-DD>/retrieval-log.jsonl`. This is base operational telemetry, always on. Two writers: the per-turn hook (`hooks/retrieve-context-hook.mjs`) emits the canonical product event each prompt, and the agent writes its own events for retrievals it runs beyond the hook, via `scripts/record-retrieval-event.mjs`. Schema and reading patterns in `references/retrieval.md`.
 
-**PROJECT.md management events.** PROJECT.md is agent-managed; effectiveness is measured via structured event emission, not user review. Two logs carry the signal — both written by `scripts/log-event.mjs` (shared helper):
+**PROJECT.md management events.** PROJECT.md is agent-managed; effectiveness is measured via structured event emission, not user review. Two logs carry the signal — both written by `scripts/event-log.mjs` (shared helper):
 
 | File | Event kinds | Written by |
 |---|---|---|

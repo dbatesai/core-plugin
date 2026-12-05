@@ -254,6 +254,13 @@
       "surface": "shipped"
     },
     {
+      "name": "event-log",
+      "kind": "script",
+      "harness": "shared",
+      "path": "skills/core/scripts/event-log.mjs",
+      "surface": "shipped"
+    },
+    {
       "name": "file-lock",
       "kind": "script",
       "harness": "shared",
@@ -566,6 +573,13 @@
       "kind": "script",
       "harness": "shared",
       "path": "skills/core/scripts/record-retrieval-event.mjs",
+      "surface": "shipped"
+    },
+    {
+      "name": "registered-root",
+      "kind": "script",
+      "harness": "shared",
+      "path": "skills/core/scripts/registered-root.mjs",
       "surface": "shipped"
     },
     {

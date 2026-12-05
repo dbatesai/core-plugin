@@ -52,7 +52,7 @@ import { createHash } from 'node:crypto';
 import { isCliEntry } from './cli-entry.mjs';
 import { loadSnapshot, assertStoreBoundary, refusalExit } from './generate-summary-index.mjs';
 import { runHarness, validateGold } from './retrieval-harness.mjs';
-import { logEvent } from './log-event.mjs';
+import { logEvent } from './event-log.mjs';
 import { loadEvents, computeTierDistribution } from './analyze-retrieval-quality.mjs';
 import { producerIdentity } from './producer-identity.mjs';
 import { ensureStoreIgnores, folderChain } from './store-ignores.mjs';

@@ -73,7 +73,7 @@ Used by the Tier 2 retrieval protocol: call this to get edge-reachable candidate
 
 ### `record-retrieval-event.mjs`
 
-Validated producer for retrieval-quality evidence. Writes a `kind: "retrieval"` event through `log-event.mjs` to `<project>/_sessions/<date>/retrieval-log.jsonl` — the sole event substrate.
+Validated producer for retrieval-quality evidence. Writes a `kind: "retrieval"` event through `event-log.mjs` to `<project>/_sessions/<date>/retrieval-log.jsonl` — the sole event substrate.
 
 ```bash
 node ${CLAUDE_PLUGIN_ROOT}/skills/core/scripts/record-retrieval-event.mjs <project> --event-json '{"trigger":"session-start","intent_topics":["memory"],"tier_reached":1,"escalation_path":[1],"units_retrieved":[{"id":"dc-memory","tier":1}],"dip_back_count":0}'

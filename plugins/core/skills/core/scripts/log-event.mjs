@@ -1,33 +1,26 @@
 /**
- * log-event.mjs — shared structured-logging helper.
+ * log-event.mjs — metrics storage paths and the metrics on/off gate.
  *
- * PROJECT.md management is agent-managed; effectiveness is measured via
- * structured event emission, not user review. This helper centralizes the
- * JSONL append discipline used by hot-section.mjs (retrieval-log.jsonl) and
- * demote-moves.mjs + compact-project.mjs (hygiene-log.jsonl).
+ * Resolves where captured metrics live for a project (resolveStoragePath,
+ * operationalMetricsDir, trustedMetricsDir), the history folders older versions
+ * used, and metricsEnabled. The shared JSONL event logger (logEvent and its
+ * helpers) is defined in event-log.mjs and re-exported here, so existing
+ * imports from this file keep working.
  *
  * The script ships with the plugin (not per-project) by design.
  * The plugin ships Node.js (.mjs) only, zero dependencies.
- *
- * The `_sessions/<date>/<filename>.jsonl` JSONL logs are the sole event
- * substrate — there is no OTel or other dual-write.
- *
- * Library usage:
- *   import { logEvent, eventLogPath } from './log-event.mjs';
- *   logEvent('<project>', 'hygiene-log.jsonl', { kind: 'demote-moves', ... });
- *
- * Failure mode discipline: silent skip when projectDir doesn't exist. Hosts
- * that emit events shouldn't crash if their target dir is misconfigured —
- * the missing log will surface separately when the analyzer runs.
  */
 
-import {  existsSync, readFileSync, realpathSync, lstatSync, openSync, writeFileSync, closeSync, constants as fsConstants } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, lstatSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { containedPath, coreHome } from './trusted-home.mjs';
 import { captureDisabledMarkerCandidates, EXTERNAL_MARKER } from './metrics-init.mjs';
 import { projectRootFor, stateDir, detectStateHarness, readManifest, manifestOptsOutUnverified, readCaptureOptOuts, readPinSigned, readHeldSigned, historyRecordFolders, stateHarnessesPartial, stateLocations, registryShapeProblem, readSignedFileAt, canonical as canonicalPath, METRICS_OWNER_FILE, pathPresence } from './project-state.mjs';
 import { legacyMetricsPins } from './migrate-workspace-state.mjs';
-import { ensureStoreIgnores, ensureRealFolders, folderChain, makeRealDir, METRICS_IGNORE, SESSIONS_IGNORE } from './store-ignores.mjs';
+import { ensureStoreIgnores, ensureRealFolders, folderChain, makeRealDir, METRICS_IGNORE } from './store-ignores.mjs';
+
+// The event logger is defined in event-log.mjs; re-exported so existing imports keep working.
+export { todayUTC, eventLogPath, resolveSessionId, MAX_ATTRIBUTE_STRING, sanitizeAttributeValue, appendLeaf, logEvent } from './event-log.mjs';
 import { STATE_DIRNAME } from './state-dirname.mjs';
 
 /**
@@ -225,10 +218,6 @@ export function metricsHistoryHeld(projectDir, { home = coreHome(), env = proces
   return held;
 }
 
-export function todayUTC() {
-  return new Date().toISOString().slice(0, 10);
-}
-
 /**
  * Operational-meta metrics dir for a project (spec §17.6): the derived,
  * regeneratable side of the split — classified/, detectors/, rollups/, etc.
@@ -348,104 +337,4 @@ function metricsEnabledFromState({ project, env, home, flag }) {
     if (readCaptureOptOuts(join(root, 'workspace.json')).metrics_enabled === false) return false;
   }
   return true; // default-ON: instrument by default; opt out via env or workspace flag
-}
-
-export function eventLogPath(projectDir, filename, { today } = {}) {
-  const date = today || todayUTC();
-  return join(projectDir, '_sessions', date, filename);
-}
-
-/**
- * Resolve the session id for trace bucketing.
- *
- * Resolution chain, in order:
- *   1. explicit option
- *   2. CLAUDE_CODE_SESSION_ID (Claude Code's native env var)
- *   3. CODEX_THREAD_ID (Codex Desktop on Windows; a `019e6287-...`-shaped id)
- *   4. sentinel `no-session-context`
- *
- * Codex's THREAD_ID is per-thread/per-conversation, good enough for trace
- * grouping and cross-event correlation. Not semantically identical to Claude
- * Code's session.id — name it as `codex-thread-id-fallback` in tests so the
- * provenance stays visible.
- */
-export function resolveSessionId({ explicit } = {}) {
-  if (explicit) return explicit;
-  if (process.env.CLAUDE_CODE_SESSION_ID) return process.env.CLAUDE_CODE_SESSION_ID;
-  if (process.env.CODEX_THREAD_ID) return process.env.CODEX_THREAD_ID;
-  return 'no-session-context';
-}
-
-// Bound and sanitize what lands in metrics payloads. Project content
-// (unit ids, file paths, free text) reaches logEvent calls; without a cap, an
-// adversarial or just-huge value is serialized verbatim into the trace JSONL.
-export const MAX_ATTRIBUTE_STRING = 1000;
-const MAX_ATTRIBUTE_DEPTH = 4;
-const MAX_ATTRIBUTE_ENTRIES = 100;
-// C0 controls except \n (0x0A) and \t (0x09), plus DEL. JSON escaping makes them
-// inert on disk, but downstream renderers of the trace are not guaranteed to.
-const CONTROL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
-
-export function sanitizeAttributeValue(value, { maxLen = MAX_ATTRIBUTE_STRING, maxDepth = MAX_ATTRIBUTE_DEPTH } = {}) {
-  if (typeof value === 'string') {
-    const stripped = value.replace(CONTROL_CHARS_RE, '');
-    return stripped.length > maxLen
-      ? `${stripped.slice(0, maxLen)}…[truncated ${stripped.length - maxLen} chars]`
-      : stripped;
-  }
-  if (value == null || typeof value === 'number' || typeof value === 'boolean') return value;
-  if (maxDepth <= 0) return '[depth-capped]';
-  if (Array.isArray(value)) {
-    return value.slice(0, MAX_ATTRIBUTE_ENTRIES).map((v) => sanitizeAttributeValue(v, { maxLen, maxDepth: maxDepth - 1 }));
-  }
-  if (typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value).slice(0, MAX_ATTRIBUTE_ENTRIES)) {
-      out[sanitizeAttributeValue(k, { maxLen: 200, maxDepth: 1 })] = sanitizeAttributeValue(v, { maxLen, maxDepth: maxDepth - 1 });
-    }
-    return out;
-  }
-  return sanitizeAttributeValue(String(value), { maxLen, maxDepth });
-}
-
-// Returns a write outcome — {legacy, reason?} — so producers can tell a
-// delivered event from a silently-swallowed one. Still best-effort: never
-// throws, never blocks the host.
-// Appends only to a single-named regular file, or creates it; never through a link. O_NOFOLLOW where the
-// platform has it, and the lstat check everywhere.
-export function appendLeaf(file, text, mode = 0o644) {
-  let st = null;
-  try { st = lstatSync(file); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-  if (st && (!st.isFile() || st.nlink !== 1)) throw Object.assign(new Error('log file is a link or not a regular file'), { code: 'LOG_UNSAFE' });
-  const fd = openSync(file, fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW || 0), mode);
-  // writeFileSync on a descriptor keeps writing until every byte is down, or throws.
-  try { writeFileSync(fd, text); } finally { closeSync(fd); }
-}
-
-export function logEvent(projectDir, filename, event, { today, now } = {}) {
-  const outcome = { legacy: false };
-  if (!existsSync(projectDir)) { outcome.reason = 'project-dir-missing'; return outcome; }
-  const date = today || todayUTC();
-  const sessionDir = join(projectDir, '_sessions', date);
-  // Machine telemetry stays out of git from its first line; the rest of `_sessions/` stays visible.
-  // A linked folder on the way, or an ignore file that couldn't be made, means nothing is appended.
-  const chain = folderChain(projectDir, '_sessions');
-  if (chain !== 'real' && chain !== 'absent') { outcome.reason = 'sessions-folder-unsafe'; return outcome; }
-  try { if (chain === 'absent') makeRealDir(projectDir, '_sessions'); }
-  catch { outcome.reason = 'session-dir-create-failed'; return outcome; }
-  if (ensureStoreIgnores(projectDir, { families: [SESSIONS_IGNORE], verify: false }).length) { outcome.reason = 'ignore-policy-not-established'; return outcome; }
-  const dated = folderChain(projectDir, `_sessions/${date}`);
-  if (dated !== 'real' && dated !== 'absent') { outcome.reason = 'sessions-folder-unsafe'; return outcome; }
-  try { if (dated === 'absent') makeRealDir(projectDir, `_sessions/${date}`); }
-  catch { outcome.reason = 'session-dir-create-failed'; return outcome; }
-  const ts = now || new Date().toISOString();
-  const record = { ts, ...event };
-
-  try {
-    appendLeaf(join(sessionDir, filename), JSON.stringify(record) + '\n');
-    outcome.legacy = true;
-  } catch {
-    outcome.reason = 'legacy-append-failed'; // best-effort by design — reported, not thrown
-  }
-  return outcome;
 }
