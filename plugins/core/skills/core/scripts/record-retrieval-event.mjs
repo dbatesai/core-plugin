@@ -9,7 +9,7 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { logEvent, sanitizeAttributeValue } from './log-event.mjs';
+import { logEvent, sanitizeAttributeValue } from './event-log.mjs';
 import { producerIdentity } from './producer-identity.mjs';
 import { isCliEntry } from './cli-entry.mjs';
 

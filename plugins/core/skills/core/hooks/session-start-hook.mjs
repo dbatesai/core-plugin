@@ -41,7 +41,7 @@ import { join } from 'node:path';
 import { logHookEvent } from './hook-log.mjs';
 import { trustedHome } from '../scripts/trusted-home.mjs';
 import { isCliEntry } from '../scripts/cli-entry.mjs';
-import { resolveRegisteredRoot } from '../scripts/close-pass.mjs';
+import { resolveRegisteredRoot } from '../scripts/registered-root.mjs';
 import { projectOnlyHint } from '../scripts/project-only.mjs';
 import { settleStateFolderName } from '../scripts/state-dirname.mjs';
 

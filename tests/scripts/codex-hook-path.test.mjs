@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join, dirname } from 'node:path';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync, cpSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { trustedTestTmpRoot, registryEnvFor } from './trusted-test-tmp.mjs';
 
@@ -153,4 +153,39 @@ test('retrieval receipts carry the harness that invoked the hook, from the expli
   assert.equal(resolveHookHarness({ CODEX_PLUGIN_ROOT: '/x' }), 'codex');
   assert.equal(resolveHookHarness({}), null, 'unknown stays unknown, not guessed');
   assert.ok(RETRIEVAL_REASONS.includes('import-failed'));
+});
+
+// Negative case `codex-hook-path-registered`.
+// The unregistered test above only proves the stderr fallback. Here the project IS registered,
+// so the import-failed receipt must reach that project's own hook log, which needs the wrapper's
+// dynamic load of the registered-root check to survive. A copy of hooks/ and scripts/ keeps every
+// relative import real; only the shared retrieval module is broken.
+test('codex-hook-path-registered: a registered project gets the import-failed receipt in its own hook log', () => {
+  const pkg = mkdtempSync(join(tmpdir(), 'codex-wrapper-registered-'));
+  const project = makeStore(mkdtempSync(join(tmpdir(), 'codex-registered-project-')));
+  try {
+    const skill = join(pkg, 'skills', 'core');
+    for (const d of ['hooks', 'scripts']) cpSync(join(HOOKS_DIR, '..', d), join(skill, d), { recursive: true });
+    writeFileSync(join(skill, 'hooks', 'retrieve-context-hook.mjs'), 'export function main( {{{ syntax error\n');
+    const r = spawnSync('node', [join(skill, 'hooks', 'retrieve-context-hook-codex.mjs')], {
+      input: JSON.stringify({ cwd: project, session_id: 'registered-import-probe' }),
+      env: { ...process.env, CORE_HOOKS_LOG_FILE: undefined, ...registryEnvFor(project) },
+      encoding: 'utf8',
+    });
+    assert.equal(r.status, 0, 'the turn still passes');
+    assert.equal(r.stdout, '', 'nothing is injected into the user context');
+    const log = join(project, '_core', '_hooks', 'hooks-log.jsonl');
+    assert.ok(existsSync(log), `the registered project's hook log exists (stderr: ${r.stderr.trim()})`);
+    const rows = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const row = rows.find((x) => x.reason === 'import-failed');
+    assert.ok(row, 'an import-failed receipt landed in the project log');
+    assert.equal(row.hook, 'retrieve-context');
+    assert.equal(row.action, 'failed');
+    assert.equal(row.harness, 'codex');
+    assert.equal(row.error_code, 'SyntaxError');
+    assert.ok(!/"reason":"import-failed"/.test(r.stderr), 'the stderr fallback did not fire');
+  } finally {
+    rmSync(pkg, { recursive: true, force: true });
+    rmSync(project, { recursive: true, force: true });
+  }
 });

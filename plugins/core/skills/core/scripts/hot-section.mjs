@@ -27,7 +27,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve, join, basename, dirname } from 'node:path';
 import { iterUnits, score, isInvalidated } from './priority.mjs';
-import { logEvent } from './log-event.mjs';
+import { logEvent } from './event-log.mjs';
 import { atomicWriteFileSync } from './fs-atomic.mjs';
 import { hashText, stampFile, readProjectCache, stampNeedsRecovery, stampRecoveryMessage } from './state-cache.mjs';
 import { isCliEntry } from './cli-entry.mjs';

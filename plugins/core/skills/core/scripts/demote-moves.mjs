@@ -36,7 +36,7 @@ import { readFileSync, existsSync, lstatSync } from 'node:fs';
 import { atomicWriteFileSync } from './fs-atomic.mjs';
 import { parseFlatFrontmatter } from './frontmatter-flat.mjs';
 import { resolve, join } from 'node:path';
-import { logEvent, todayUTC } from './log-event.mjs';
+import { logEvent, todayUTC } from './event-log.mjs';
 import { PROJECT_MD_CAP_BYTES } from './compact-project.mjs';
 import { readProjectCache } from './state-cache.mjs';
 import { classifyProjectMdChange, recordProjectMdWrite } from './hot-section.mjs';

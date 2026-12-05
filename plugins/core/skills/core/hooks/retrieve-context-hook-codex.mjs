@@ -32,7 +32,7 @@ async function importFailedReceipt(error) {
   try {
     let cwd = process.cwd();
     try { const p = JSON.parse(readFileSync(0, 'utf8')); if (typeof p.cwd === 'string' && p.cwd) cwd = p.cwd; } catch { /* no payload */ }
-    const { resolveRegisteredRoot } = await import('../scripts/close-pass.mjs');
+    const { resolveRegisteredRoot } = await import('../scripts/registered-root.mjs');
     const { logHookEvent } = await import('./hook-log.mjs');
     const projectRoot = resolveRegisteredRoot(cwd);
     if (projectRoot) written = logHookEvent({ ...event, projectRoot }).written === true;
