@@ -122,7 +122,7 @@ Two writers share the producer helper. The per-turn hook (`hooks/retrieve-contex
 node <scripts>/record-retrieval-event.mjs <project> --event-json '<json>'
 ```
 
-`<scripts>` is the literal scripts path from `SKILL.md` §"Running CORE's scripts". The helper validates the row, then writes it through `log-event.mjs` to the `_sessions` JSONL — the sole event substrate. Per-event schema:
+`<scripts>` is the literal scripts path from `SKILL.md` §"Running CORE's scripts". The helper validates the row, then writes it through `event-log.mjs` to the `_sessions` JSONL — the sole event substrate. Per-event schema:
 
 ```jsonl
 {
