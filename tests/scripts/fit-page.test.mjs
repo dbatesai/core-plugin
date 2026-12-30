@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, symlinkSync, readdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
-  fitProject, fitMemory, shortLine, PROJECT_BUDGET_BYTES, PROJECT_TARGET_BYTES,
+  fitProject, fitMemory, shortLine, HOLD_RULE, PROJECT_BUDGET_BYTES, PROJECT_TARGET_BYTES,
   MEMORY_BUDGET_BYTES, MEMORY_TARGET_BYTES,
 } from '../../plugins/core/skills/core/scripts/fit-page.mjs';
 import { PROJECT_MD_CAP_BYTES, SOFT_TARGET_BYTES } from '../../plugins/core/skills/core/scripts/compact-project.mjs';
@@ -14,6 +14,9 @@ import { DEFAULT_MEMORY_CAP_BYTES } from '../../plugins/core/skills/core/scripts
 import { stampCreatedBaseline } from '../../plugins/core/skills/core/scripts/lifecycle-detect.mjs';
 import { readProjectCache } from '../../plugins/core/skills/core/scripts/state-cache.mjs';
 import { classifyProjectMdChange } from '../../plugins/core/skills/core/scripts/hot-section.mjs';
+
+import { demoteMoves } from '../../plugins/core/skills/core/scripts/demote-moves.mjs';
+import { symlinkCapable } from './trusted-test-tmp.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../../plugins/core/skills/core/scripts/fit-page.mjs', import.meta.url));
 const SMALL = { budget: 3000, target: 1500 };
@@ -217,6 +220,28 @@ test('an existing archive keeps its bytes and an entry already in it is not appe
   assert.equal(archive(dir).split(block).length, 2);
 });
 
+test('a page edited while the archive was being written is refused and keeps the edit', () => {
+  const dir = project();
+  const edited = `${projectPage()}- Typed during the pass.\n`;
+  const r = fitProject(dir, {
+    apply: true, ...SMALL,
+    writeArchive: (path, data) => { writeFileSync(path, data); writeFileSync(join(dir, 'PROJECT.md'), edited); },
+  });
+  assert.equal(r.status, 'refused');
+  assert.equal(r.reason, 'stale-preimage');
+  assert.equal(page(dir), edited);
+});
+
+test('a finished short line later demoted by demote-moves still leads to its full text', () => {
+  const text = `# Demo\n\n## Moves\n\n- [x] **Finished 2026-01-02.** ${filler('old', 8)}\n`;
+  const dir = project(text);
+  const [move] = fitProject(dir, { apply: true, budget: 100, target: 0 }).moves;
+  assert.equal(demoteMoves(dir, { today: '2026-06-02' }).demoted, 1);
+  assert.ok(!page(dir).includes(move.key), 'the short line left the page');
+  assert.ok(archive(dir).includes(move.short.trimEnd()), 'and went to the archive with its key');
+  assert.ok(archive(dir).includes(`### ${move.key}`) && archive(dir).includes(move.block.trimEnd()));
+});
+
 test('CRLF endings are preserved in the page and the archive', () => {
   const dir = project(projectPage().replace(/\n/g, '\r\n'));
   const r = fitProject(dir, { apply: true, budget: 3000, target: 0 });
@@ -230,6 +255,28 @@ test('abbreviations and code spans do not cut a hold sentence apart', () => {
   const line = `- **A lead that is long enough to stand on its own as the headline of it.** ${filler('x', 3)} Do not run tools, e.g. The \`sync. Now\` step, on a live project.\n`;
   const short = shortLine(line, 'A.md', 'K');
   assert.ok(short.includes('Do not run tools, e.g. The `sync. Now` step, on a live project.'), short);
+});
+
+test('holds, limits and waits are recognised however they are worded', () => {
+  for (const s of [
+    "The plan isn't approved.", "The build hasn’t shipped.", 'It needs his answer first.', 'Needs her sign-off.',
+    'Windows runs are allowed (tests only).', 'Stop the loop on a low disk.', "Nothing runs without the owner's yes.",
+    'Requires a second reader.', 'The owner has not answered the review questions.', 'Nothing is designed or built yet.',
+    'No replies yet.', 'The slice is explained and undecided.', 'Ask first.', 'It waits on the other seat.',
+    'Never merge it.', 'Held at that commit.', 'The release is blocked.', 'Do this unless the disk is full.',
+    'The reviewer must run it.', 'Moving computers is not the goal.', 'At most twenty sessions.',
+  ]) assert.ok(HOLD_RULE.test(s), `missed: ${s}`);
+  for (const s of [
+    'The suite passed on both machines.', 'The page was rebuilt that evening.', 'Notable changes are listed.',
+    'The knot was untied.', 'Two files moved into the folder.',
+  ]) assert.ok(!HOLD_RULE.test(s), `over-matched: ${s}`);
+});
+
+test('every link form survives, including one written inside backticks', () => {
+  const links = ['`[[obs-inside-ticks]]`', '[[obs-bare]]', '[a page](docs/a (1).md)', 'https://example.com/x', '`src/run.mjs`', '*Backed by [[dc-1-backing]]*'];
+  const block = `- **A lead long enough to be a headline for this entry.** ${filler('l', 4)} See ${links.join(' then ')} there.\n`;
+  const short = shortLine(block, 'A.md', 'K');
+  for (const link of links) assert.ok(short.includes(link.replace(/^`(\[\[.*\]\])`$/, '$1')), `lost ${link}: ${short}`);
 });
 
 // ---------- MEMORY.md ----------
@@ -271,7 +318,7 @@ test('MEMORY.md: long entries move under archive/, the unit list and pointers st
     assert.equal(lineWith(after, needle), lineWith(memoryPage(), needle), needle);
   }
   const day = lineWith(after, '**Tuesday**');
-  assert.ok(day.startsWith('- **Tuesday**: Detail tue number 0'), day);
+  assert.ok(day.startsWith('- **Tuesday** Do not launch before the check.'), day);
   assert.ok(day.includes('Do not launch before the check.') && day.includes('`_summaries/summary-2026-01-02.md`'));
   assert.match(day, /\(full text: `archive\/MEMORY-ARCHIVE\.md` FP-/);
   const archived = new Set(readFileSync(m.archive, 'utf8').split('\n'));
@@ -303,6 +350,39 @@ test('MEMORY.md: an entry written by someone else during the pass survives', () 
   });
   assert.equal(r.status, 'written');
   assert.ok(readFileSync(m.path, 'utf8').includes(added));
+});
+
+test('MEMORY.md: a linked page or archive is refused', { skip: !symlinkCapable() }, () => {
+  const real = memory();
+  const elsewhere = mkdtempSync(join(tmpdir(), 'fit-outside-'));
+  symlinkSync(elsewhere, join(real.dir, 'archive'), 'dir');
+  assert.equal(fitMemory(real.path, { apply: true, budget: 1000, target: 0 }).status, 'refused');
+  assert.equal(readFileSync(real.path, 'utf8'), memoryPage());
+  assert.deepEqual(readdirSync(elsewhere), []);
+  const linked = mkdtempSync(join(tmpdir(), 'fit-linked-'));
+  symlinkSync(real.path, join(linked, 'MEMORY.md'), 'file');
+  assert.equal(fitMemory(join(linked, 'MEMORY.md'), { apply: true, budget: 1000, target: 0 }).status, 'refused');
+});
+
+test('MEMORY.md: a file that changes on every attempt is refused and left as the other writer had it', () => {
+  const m = memory();
+  const r = fitMemory(m.path, {
+    apply: true, budget: 1000, target: 0,
+    beforeWrite: (attempt) => writeFileSync(m.path, `${memoryPage()}- Write ${attempt}.\n`),
+  });
+  assert.equal(r.status, 'refused');
+  assert.equal(readFileSync(m.path, 'utf8'), `${memoryPage()}- Write 2.\n`);
+});
+
+test('CLI: a linked archive is refused with exit 3 before anything is written', { skip: !symlinkCapable() }, () => {
+  const dir = project();
+  const outside = join(mkdtempSync(join(tmpdir(), 'fit-outside-')), 'other.md');
+  writeFileSync(outside, 'not ours\n');
+  symlinkSync(outside, join(dir, 'PROJECT-ARCHIVE.md'), 'file');
+  const run = spawnSync(process.execPath, [SCRIPT, dir, '--apply'], { encoding: 'utf8' });
+  assert.equal(run.status, 3, run.stderr);
+  assert.equal(page(dir), projectPage());
+  assert.equal(readFileSync(outside, 'utf8'), 'not ours\n');
 });
 
 test('MEMORY.md: any other file name is refused, and bytes that are not UTF-8 are left alone', () => {

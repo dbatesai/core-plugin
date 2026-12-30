@@ -202,7 +202,7 @@ node <scripts>/fit-page.mjs "<project>" --apply
 node <scripts>/fit-page.mjs --memory-md "<MEMORY.md path>" --apply
 ```
 
-A `refused` line means nothing in the page changed: reconcile what it names, then run it again. If it says a page is still over budget, finish the job yourself: shorten prose or short entries outside the What & Why, Critical Premises and Right now sections, appending the original words to the same archive first. After a hand edit to `PROJECT.md`, and only if the preflight above found it `clean` or `generated-only`, run `node <scripts>/lifecycle-detect.mjs "<project>" --stamp-created "<project>/PROJECT.md" --kind project` as the very next command.
+A `refused` line means nothing in the page changed: reconcile what it names, then run it again. If it says a page is still over budget, finish the job yourself: shorten prose or short entries outside the What & Why, Critical Premises and Right now sections, appending the original words to the same archive first. Before a hand edit to `PROJECT.md`, run the preflight again, since the scripts above have written to it; edit only if it says `clean` or `generated-only`, then run `node <scripts>/lifecycle-detect.mjs "<project>" --stamp-created "<project>/PROJECT.md" --kind project` as the very next command.
 
 Report the demoted count and the before/after sizes the scripts print. Size warnings from the first three scripts are answered by `fit-page.mjs`, not passed to the user.
 

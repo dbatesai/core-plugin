@@ -49,28 +49,19 @@ export const MEMORY_BUDGET_BYTES = Math.floor(DEFAULT_MEMORY_CAP_BYTES * 0.9);
 export const MEMORY_TARGET_BYTES = Math.floor(DEFAULT_MEMORY_CAP_BYTES * 0.75);
 export const MEMORY_ARCHIVE_FILE = 'MEMORY-ARCHIVE.md';
 /** An entry moves only if its short line saves at least this much. */
-export const MIN_SAVING_BYTES = 100;
-/** A bold lead shorter than this is a label: the sentence after it is kept too. */
-const LABEL_CHARS = 60;
+export const MIN_SAVING_BYTES = 60;
 
-// Sentences that hold, limit or wait on someone. Over-matching only keeps more in the page, but a
-// pattern that matches ordinary reporting ("approved", "only", "is not") would keep nearly all of it.
+// Sentences that hold, limit or wait on someone. Such a sentence is usually a negation ("has not
+// answered", "isn't approved"), an "only", a condition or a waiting word, so all of those count.
+// Matching too much leaves a longer short line; matching too little hides a limit in the archive.
 export const HOLD_RULE = new RegExp(String.raw`\b(?:` + [
-  String.raw`never|cannot|can['’]t|won['’]t|(?:do|must|may|should|shall|will) not|(?:don|mustn|shouldn)['’]t`,
-  'until|unless|not yet',
-  String.raw`only (?:if|when|after|with|once|by)|only \w+ (?:may|can|merges?|decides?|approves?|triggers?)`,
-  String.raw`paus(?:e|es|ed)|on hold|holds?|held|blocked|pending|deferred|parked|frozen|owed|still open`,
-  String.raw`wait(?:s|ed|ing)?|await(?:s|ed|ing)?`,
-  String.raw`(?:need|require)s? (?:an? )?(?:yes|approval|sign-?off|permission|go-ahead|decision)`,
-  String.raw`(?:need|require)s? (?:his|her|their|your|the (?:owner|user)['’]s|\w+['’]s) (?:ok|okay|yes|go|approval|decision|call|answer|input|review|check)`,
-  String.raw`approval|sign-?off|go-ahead|ask(?:s)? (?:first|before)`,
-  String.raw`at most|no more than|capped|limited to|limit (?:is|of)`,
-  String.raw`(?:not|nothing(?: is| has)?(?: been)?) (?:approved|authori[sz]ed|allowed|verified|established|decided|merged|shipped|pushed|released|built|switche[sd]|changes)`,
-  'superseded|reverted|withdrawn|expires?|deadline',
+  String.raw`never|not|nothing|none|neither|nor|no|cannot|\w+n['’]t|without|except|only`,
+  'until|unless|yet',
+  String.raw`paus(?:e|es|ed|ing)|holds?|holding|held|block(?:s|ed|er|ers|ing)?|pending|defer(?:s|red|ring)?|parked|frozen|freeze|stop(?:s|ped|ping)?`,
+  String.raw`wait(?:s|ed|ing)?|await(?:s|ed|ing)?|need(?:s|ed|ing)?|require(?:s|d|ment|ments)?|must|owe[sd]?|undecided|unanswered|open`,
+  String.raw`approv(?:al|e|es|ed|ing)|a yes|sign-?off|go-ahead|permission|ask(?:s)? (?:first|before)`,
+  String.raw`limit(?:s|ed)?|cap(?:s|ped)?|at most|at least|superseded|reverted|withdrawn|expires?|deadline`,
 ].join('|') + String.raw`)\b`, 'i');
-// "needs <Name>" is a wait on that person; case matters, so it is its own pattern.
-const WAITS_ON_NAME = /\b[Nn]eeds? [A-Z][a-z]+\b/;
-export const readsAsHold = (sentence) => HOLD_RULE.test(sentence) || WAITS_ON_NAME.test(sentence);
 
 // ---------- reading the page ----------
 
@@ -172,11 +163,27 @@ function sentences(text) {
 /** Drop bold marks a sentence split left unpaired. */
 const balanced = (s) => ((s.split('**').length - 1) % 2 ? s.replaceAll('**', '') : s);
 
+// Each form is scanned on its own, so a [[id]] or a link written inside backticks is still found.
+const LINK_FORMS = [
+  /\*Backed by[^*]*\*/g,
+  /\[\[[^\]]+\]\]/g,
+  /\[[^[\]]*\]\((?:<[^>]*>|(?:[^()]|\([^()]*\))*)\)/g,
+  /https?:\/\/[^\s)>\]`]+/g,
+  /`[^`]+`/g,
+];
+// A backticked span counts when it looks like a repo path, not a slash command or a code word.
+const isPath = (span) => (span.includes('/') && !/^`\/[\w:-]+`$/.test(span))
+  || /\.(?:md|mjs|cjs|js|ts|json|jsonl|py|sh|html|ya?ml|toml|txt|csv)\b/i.test(span);
+
 function linksIn(text) {
-  const found = text.match(/\[\[[^\]]+\]\]|\[[^\]]*\]\((?:<[^>]*>|(?:[^()]|\([^()]*\))*)\)|\*Backed by[^*]*\*|`[^`]+`|https?:\/\/[^\s)>\]`]+/g) || [];
-  // A backticked span counts when it looks like a repo path, not a slash command or a code word.
-  return [...new Set(found)].filter((l) => !l.startsWith('`')
-    || (l.includes('/') && !/^`\/[\w:-]+`$/.test(l)) || /\.(?:md|mjs|cjs|js|ts|json|jsonl|py|sh|html|ya?ml|toml|txt|csv)\b/i.test(l));
+  const found = [];
+  for (const form of LINK_FORMS) {
+    for (const m of text.matchAll(form)) {
+      if (m[0].startsWith('`') && !isPath(m[0])) continue;
+      if (!found.some((f) => f.link.includes(m[0]))) found.push({ link: m[0], at: m.index });
+    }
+  }
+  return found.sort((a, b) => a.at - b.at).map((f) => f.link);
 }
 
 export function entryKey(block) {
@@ -193,10 +200,9 @@ export function shortLine(block, archiveName, key) {
     .map((s) => s.trim()).filter(Boolean).join(' ');
   const bold = body.match(/^(?:~~)?\*\*(?:(?!\*\*).)+\*\*(?:~~)?/)?.[0];
   const all = bold ? sentences(body.slice(bold.length)) : sentences(body);
-  let lead = bold || balanced(all.shift() || '');
-  if (bold && bold.length < LABEL_CHARS && all.length) lead = `${bold} ${balanced(all.shift())}`;
+  const lead = bold || balanced(all.shift() || '');
   if (!lead) return null;
-  const holds = all.filter(readsAsHold).map(balanced);
+  const holds = all.filter((s) => HOLD_RULE.test(s)).map(balanced);
   // Punctuation that followed the bold lead stays against it.
   const kept = [lead, ...holds].join(' ').replace(/^((?:~~)?\*\*(?:(?!\*\*).)+\*\*(?:~~)?) (?=[:,;.])/, '$1');
   const links = linksIn(body).filter((l) => !kept.includes(l));
