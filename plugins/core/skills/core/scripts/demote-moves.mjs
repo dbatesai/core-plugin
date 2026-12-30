@@ -296,7 +296,7 @@ function renderArchiveBlock(demotions, today) {
   return lines.join('\n');
 }
 
-function ensureArchiveFile(projectDir) {
+export function ensureArchiveFile(projectDir) {
   const path = join(projectDir, ARCHIVE_FILE);
   if (!existsSync(path)) {
     const header = `# CORE PROJECT.md Archive\n\n> **Single-WRITE archive of entries migrated from \`PROJECT.md\`.**\n> Never read at bootstrap. Provides DELETE granularity for the user.\n\n> Newest first.\n\n---\n\n`;
@@ -324,7 +324,7 @@ function appendToArchiveMoves(archivePath, block) {
 // leaves the bullets archived but still on the agenda, and a retry would
 // append a duplicate archive block. Skip any bullet whose exact raw lines are
 // already in the archive; the retry still stubs it out of PROJECT.md.
-function containsWholeLines(text, needle) {
+export function containsWholeLines(text, needle) {
   for (let i = text.indexOf(needle); i !== -1; i = text.indexOf(needle, i + 1)) {
     const end = i + needle.length;
     const startsLine = i === 0 || text[i - 1] === '\n';

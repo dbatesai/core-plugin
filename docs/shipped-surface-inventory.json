@@ -261,6 +261,13 @@
       "surface": "shipped"
     },
     {
+      "name": "fit-page",
+      "kind": "script",
+      "harness": "shared",
+      "path": "skills/core/scripts/fit-page.mjs",
+      "surface": "shipped"
+    },
+    {
       "name": "frontmatter-flat",
       "kind": "script",
       "harness": "shared",

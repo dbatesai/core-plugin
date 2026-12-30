@@ -15,9 +15,9 @@ allowed-tools:
 
 # `/process-memory`
 
-Run the memory housekeeping pass: pull the inbox, graduate the observations that are ready, validate the units, regenerate both indexes, compact `PROJECT.md` when it's over the file cap.
+Run the memory housekeeping pass: pull the inbox, graduate the observations that are ready, validate the units, regenerate both indexes, compact `PROJECT.md` when it's over the file cap, and fit `PROJECT.md` and `MEMORY.md` to their size.
 
-The pass is best-effort, not a guarantee. Almost everything gets decided in-pass, on judgment — that's the default outcome, not the exception. What's deliberately left open and named rather than forced is narrower than it looks: an inbox block on a genuinely critical question the user hasn't answered stays in the inbox, and `PROJECT.md` or `IMPROVEMENT_LOG.md` can finish over cap with a recommendation rather than a rewrite. Step 8 narrates whatever remains open, so the honest postcondition is "everything resolvable is resolved, and anything still open is named."
+The pass is best-effort, not a guarantee. Almost everything gets decided in-pass, on judgment — that's the default outcome, not the exception. What's deliberately left open and named rather than forced is narrower than it looks: an inbox block on a genuinely critical question the user hasn't answered stays in the inbox, and `IMPROVEMENT_LOG.md` can finish over cap with a recommendation rather than a rewrite. `PROJECT.md` and `MEMORY.md` are yours to keep within size (Step 5); never ask or warn the user to trim them by hand. Step 8 narrates whatever remains open, so the honest postcondition is "everything resolvable is resolved, and anything still open is named."
 
 Runs synchronously in the current session.
 
@@ -195,7 +195,16 @@ node <scripts>/demote-state-narrative.mjs "<project>"
 - `compact-project.mjs` collapses `§Decisions` paragraphs to one-line stubs pointing at units. Auto-applies as a MIGRATE; idempotent. Also emits `kind: compact-project` with section-size breakdown and `kind: project-md-over-cap` when the file remains >70KB after compaction. Use `--section-sizes` to inspect the breakdown without writing.
 - `demote-state-narrative.mjs` walks §State and surfaces demotion candidates when the bullet carries a strict `*Backed by ...*` footer, ALL cited units are in terminal status (mirrors `demote-moves` set for cross-script symmetry), AND the most-recent backing-unit `updated:` date is >60 days old. **Default is dry-run in v1** by decision — emits a candidate list and a `kind: demote-state` event to hygiene-log without writing. Pass `--apply` only when a §State-heavy non-CORE corpus has been exercised and produces clean candidate lists for multiple sessions; flip the default in a tracked decision then. Narrate "would demote N items" only if N > 0.
 
-Report the demoted count and the before/after sizes the scripts print. Over-cap warnings after all three scripts have run name what's left — §Notes overflow or the §Moves citation-discipline gap captured at [[obs-demote-moves-first-fire-2026-05-24]].
+Then fit the two pages every session loads. `fit-page.mjs` calls no model and leaves a page within budget alone. Over budget, it moves long list entries word for word into an archive (`PROJECT-ARCHIVE.md`; `archive/MEMORY-ARCHIVE.md` beside `MEMORY.md`), checks they are all there, and only then leaves a short line for each with its holds and links. Run the second command on Claude Code only, with the `MEMORY.md` path your system prompt names:
+
+```bash
+node <scripts>/fit-page.mjs "<project>" --apply
+node <scripts>/fit-page.mjs --memory-md "<MEMORY.md path>" --apply
+```
+
+A `refused` line means nothing in the page changed: reconcile what it names, then run it again. If it says a page is still over budget, finish the job yourself: shorten prose or short entries outside the What & Why, Critical Premises and Right now sections, appending the original words to the same archive first. After a hand edit to `PROJECT.md`, and only if the preflight above found it `clean` or `generated-only`, run `node <scripts>/lifecycle-detect.mjs "<project>" --stamp-created "<project>/PROJECT.md" --kind project` as the very next command.
+
+Report the demoted count and the before/after sizes the scripts print. Size warnings from the first three scripts are answered by `fit-page.mjs`, not passed to the user.
 
 ---
 
@@ -308,7 +317,7 @@ Tell the user what happened across all steps in one tight block:
 - Validation: before/after counts (PASS/WARN/FAIL) + names of any issues surfaced for user judgment
 - Indexes: regenerated (and whether anything changed)
 - Graph decoration: units decorated, or "none needed"
-- PROJECT.md: before/after bytes if compacted, or "under cap" if not
+- PROJECT.md and MEMORY.md: before/after bytes if compacted or fitted, or "within budget"; a refused fit with its reason
 - IMPROVEMENT_LOG.md: under cap, or surfaced recommendation
 - Retrieval quality: tier distribution + any anomalies, or "clean"
 - Memory-boundary audit: 0 native-only → silence; candidates → name them as graduation prompts

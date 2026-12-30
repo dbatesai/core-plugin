@@ -58,8 +58,9 @@ test('ratchet: CLI-entry guards do not grow (target: shared helper)', () => {
   // point calling the shared isCliEntry() helper or a module-relative path
   // resolution. The ceiling counts files, one per legitimate use; a new file
   // must justify its own entry point to raise it — never a copy-paste twin.
+  // 66: fit-page.mjs is its own command and imports isCliEntry.
   const n = countMatching(/import\.meta\.url/);
-  assert.ok(n <= 65, `CLI-entry-guard occurrences grew past baseline 65 (target: one shared helper): ${n}`);
+  assert.ok(n <= 66, `CLI-entry-guard occurrences grew past baseline 66 (target: one shared helper): ${n}`);
 });
 
 test('LOCAL CLI-entry guard implementations: exactly the bootstrap resolver, everything else imports isCliEntry', () => {

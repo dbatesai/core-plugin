@@ -92,7 +92,7 @@ Hygiene is the canonical mechanism for all of these. If you find yourself buildi
 - Contradiction reconciliation when incompatible claims surface — agent judgment via `conflicts-with` edges and supersession. No automated contradiction detector ships; nothing scans the store for conflicts on its own.
 - Wikilink promotion — durable `[[unit-id]]` body links become typed `cites` edges (see §"Wikilink promotion").
 - Index regeneration — `_memories/INDEX-decisions.md`, `_memories/INDEX-risks.md`, others (was dream-cycle Phase 3d).
-- File-cap monitoring and proactive compaction when synthesis files grow over the Read tool cap (replaces the equivalent machinery from v1).
+- File-cap monitoring and proactive compaction when synthesis files grow over the Read tool cap (replaces the equivalent machinery from v1). For `PROJECT.md` and `MEMORY.md`, `scripts/fit-page.mjs` is the deterministic guard: long list entries move word for word into an archive and a short line stays. Agents manage these two files fully; the user is never asked to trim them.
 - Auto-memory ↔ unit-store reconciliation.
 - Continuous self-evaluation: storage and retrieval quality monitoring with structural adjustment.
 
@@ -104,7 +104,7 @@ Hygiene is the canonical mechanism for all of these. If you find yourself buildi
 |---|---|
 | `/process-memory` (user-invoked) | The comprehensive hygiene pass — back-fill of auto-closed sessions, archive/retire/cold-store, graduation, index regeneration, file-cap reconciliation, validity stamps, turn classification. The primary scheduled hygiene event. See `skills/process-memory/SKILL.md`. |
 | Startup backstop | Unconditional decoration + index refresh every returning-workspace bootstrap (`protocols/startup.md §"Decoration + index refresh backstop"`) — keeps the store current even when no hygiene pass ran. |
-| `/finalize` | No hygiene. The close captures material session outcomes and certifies the receipt; it deliberately runs none of this table. |
+| `/finalize` | No hygiene beyond the size guard: `fit-page.mjs` runs after the render and after the memory refresh. Otherwise the close captures material session outcomes and certifies the receipt. |
 | On-demand user request | "Run hygiene now," "graduate this," "archive the old decisions about X." |
 | Meaningful PROJECT.md change | User removes fact → retire-trigger fires for the affected units. |
 | Edit-detection hash mismatch | Reconciliation pass runs as a follow-on after edit-detection captures the user's change. |

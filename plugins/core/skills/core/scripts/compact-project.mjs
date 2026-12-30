@@ -357,7 +357,7 @@ export function main(argv) {
     process.stderr.write(
       `note: PROJECT.md is ${after} bytes (over soft target ${SOFT_TARGET_BYTES}). ` +
       `compact-project handles §Decisions ONLY — run demote-moves.mjs (§Moves) and ` +
-      `demote-state-narrative.mjs --apply (§State) for the remaining sections. ` +
+      `demote-state-narrative.mjs --apply (§State) for the remaining sections, then fit-page.mjs --apply. ` +
       `Advisory only — the script never refuses to write.\n`
     );
   }

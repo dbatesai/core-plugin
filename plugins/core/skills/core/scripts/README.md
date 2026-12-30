@@ -96,6 +96,17 @@ node ${CLAUDE_PLUGIN_ROOT}/skills/core/scripts/check-units.mjs <project> --json
 
 Exit codes: 0 = all pass, 1 = warnings, 2 = failures. Run at `/process-memory` to surface hygiene work. Run `--mode schema` after writing a new unit to catch structural errors immediately.
 
+### `fit-page.mjs`
+
+Keeps `PROJECT.md` or a `MEMORY.md` within its load size. Over budget, long list entries move word for word into an archive and a short line stays, with every hold sentence and link. Dry run by default.
+
+```bash
+node fit-page.mjs <project> [--apply]
+node fit-page.mjs --memory-md <path/MEMORY.md> [--apply]
+```
+
+---
+
 ## What lives elsewhere
 
 ### Swarm log visualization

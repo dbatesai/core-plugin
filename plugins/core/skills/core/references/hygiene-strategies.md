@@ -8,7 +8,7 @@ Phase numbers in this file are the walk order for a full hygiene pass. The canon
 
 Check the indexes before reading anything else. For each memory store (`~/.claude/projects/*/memory/`, `~/.claude/memory/`), compare what's indexed against what's on disk. Orphan files get index entries or move to `archived/`; indexed entries pointing at missing files get removed. A wrong map silently breaks everything downstream.
 
-Then catalog what exists: file types, names, last-modified dates, topic coverage. Surface over-grown indexes (per-project `MEMORY.md` is auto-injected up to 200 lines) and split topic content into sub-files so the index stays index-only.
+Then catalog what exists: file types, names, last-modified dates, topic coverage. Surface over-grown indexes (per-project `MEMORY.md` is auto-injected up to 200 lines) and split topic content into sub-files so the index stays index-only. `fit-page.mjs --memory-md <path> --apply` holds its byte size.
 
 ## Phase 2: Semantic Distillation
 
@@ -42,7 +42,7 @@ Example: a decision unit archived three months back keeps showing up in protocol
 
 ### 3c — File-Cap Reconciliation
 
-File-cap reconciliation is the file-cap monitoring in `protocols/hygiene.md`. There is no MIGRATE count and no path choice. Monitor the synthesis files (`PROJECT.md`, `IMPROVEMENT_LOG.md`, any project-flagged synthesis file) against the Read-tool soft target, and when one is over, proactively compact it per `hygiene.md §"file-cap monitoring and proactive compaction"` — archive/retire the units behind the over-cap section, rotate the log, leave grep stubs where a compaction migrates content. Surface the volume to the user (how much was compacted, from where to where) so the work stays visible; the user doesn't re-decide a strategy, they just see what happened.
+File-cap reconciliation is the file-cap monitoring in `protocols/hygiene.md`. There is no MIGRATE count and no path choice. Monitor the synthesis files (`PROJECT.md`, `IMPROVEMENT_LOG.md`, any project-flagged synthesis file) against the Read-tool soft target, and when one is over, proactively compact it per `hygiene.md §"file-cap monitoring and proactive compaction"` — archive/retire the units behind the over-cap section, rotate the log, leave grep stubs where a compaction migrates content. Surface the volume to the user (how much was compacted, from where to where) so the work stays visible; the user doesn't re-decide a strategy, they just see what happened. Then run `fit-page.mjs <project> --apply`, which keeps `PROJECT.md` within size; never ask the user to trim it.
 
 **Calibration default** — trigger at ~80% of the Read-tool cap (the `compact-project.mjs --check` soft target). Tune per project if a synthesis file runs hot.
 

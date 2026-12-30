@@ -131,7 +131,7 @@ export function runMaintenance(projectPath, { apply = true, now = new Date().toI
   if (existsSync(pmPath)) {
     const bytes = statSync(pmPath).size;
     if (bytes > PROJECT_SOFT_CAP_BYTES) {
-      notes.push(`PROJECT.md is ${(bytes / 1000).toFixed(1)}KB, over the ~${PROJECT_SOFT_CAP_BYTES / 1000}KB soft cap — run compaction`);
+      notes.push(`PROJECT.md is ${(bytes / 1000).toFixed(1)}KB, over the ~${PROJECT_SOFT_CAP_BYTES / 1000}KB soft cap — run compaction, then fit-page.mjs --apply`);
     }
   }
 

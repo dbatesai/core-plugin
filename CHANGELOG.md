@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `fit-page.mjs` keeps `PROJECT.md` and `MEMORY.md` within their load size with no model call. Over budget, long list entries move word for word into `PROJECT-ARCHIVE.md` or `archive/MEMORY-ARCHIVE.md`, and each leaves a short line with its date, lead, hold and wait sentences, links and a key. The archive is written and checked before the page. `/process-memory` and `/finalize` run it, and no protocol asks the user to trim either file.
+- `/finalize` stamps a `PROJECT.md` render as soon as it is written.
+
 ### Changed
 - Every command the skills tell the agent to run is now one plain `node <scripts>/<name>.mjs …` per Bash call: the `[ -n "$CORE_ROOT" ] && … || echo MARKER` guards, the `${CORE_ROOT}` variable, the `|| true` and `2>/dev/null` tails and the shell redirects are gone from `startup.md`, the other protocols, the references and every companion skill. A chained or variable-prefixed command can never match a permission rule, so each CORE call asked for approval; a plain call matches one rule. `<scripts>` is defined once in `core/SKILL.md` from `${CLAUDE_PLUGIN_ROOT}`, which the harness substitutes at load; the failure markers moved into prose and are raised on a non-zero exit, and `Cannot find module` is the unresolved-root signal.
 - Each skill that runs CORE scripts (`core`, `finalize`, `process-memory`, `metrics`, `memory-view`, `configure-project`) pre-approves exactly that shape in its `allowed-tools` frontmatter — `Bash(node ${CLAUDE_PLUGIN_ROOT}/skills/core/scripts/*.mjs *)` and the bare form — so the turn that invokes a CORE skill needs no settings at all. The bare `Bash` grants three skills carried are gone.

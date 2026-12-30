@@ -11,7 +11,7 @@ allowed-tools:
 
 You're closing the session. Project state has been updating continuously — observations written as the user talks, units graduated as patterns emerge, PROJECT.md re-rendered when something meaningful changed. Finalize is the bounded close: preserve what this session produced that isn't yet durable, write the resume summary, certify the exact-session receipt. Nothing else.
 
-Everything the old close did beyond that has a different home: memory maintenance runs in `/process-memory`, analytics in `/metrics`, priority recentering in `/refocus`, plugin-development checks in the test suite. Do not run those here. A close that reruns maintenance "to be safe" is a defect, not diligence.
+Everything the old close did beyond that has a different home: memory maintenance runs in `/process-memory`, analytics in `/metrics`, priority recentering in `/refocus`, plugin-development checks in the test suite. Do not run those here. A close that reruns maintenance "to be safe" is a defect, not diligence. The size guard `fit-page.mjs` (Steps 3 and 5) is not such a rerun: it is deterministic, calls no model and leaves a page within budget alone.
 
 **Where the scripts are.** `<scripts>` below is `${CLAUDE_PLUGIN_ROOT}/skills/core/scripts` — type that path in full (forward slashes; double-quote the script path if it contains a space, per `core/SKILL.md` §"Running CORE's scripts"), one `node <scripts>/<name>.mjs …` per Bash call, nothing chained, no `cd`, no variable prefix, no redirect. (If the variable shows unexpanded, the harness didn't substitute it: take this skill's base directory, strip `/skills/finalize`, append `/skills/core/scripts`.) If `node` answers `Cannot find module`, the install path is wrong or stale: say so, skip that step, and never run against a guessed path.
 
@@ -62,7 +62,15 @@ node <scripts>/lifecycle-detect.mjs <project> --json
 
 `pending-edit` → the user's edit wins: propagate it to source units, fire anti-resurrection for removals, and do not render over it this pass. `malformed` / `no-baseline` / `missing` / `read-only` → surface plainly, don't write. A missing baseline always refuses; only `clean` / `generated-only` proceeds. See `protocols/startup.md` §"The authorship rule" for creation-time stamping and explicit legacy-store adoption; neither is an exception for a later writer.
 
-Render only when this session materially changed §State or §Moves — a session that changed neither records `render-project-md` as `skipped`. When it fires interactively, show the draft and let the user accept or edit (their edits become ground truth and propagate back to units). Then refresh the hot section (`hot-section.mjs candidates` → compose 5–7 plain lines → `hot-section.mjs apply --file`), skipping when the existing one still describes current truth.
+Render only when this session materially changed §State or §Moves — a session that changed neither records `render-project-md` as `skipped`. When it fires interactively, show the draft and let the user accept or edit (their edits become ground truth and propagate back to units). Stamp the written render as the very next command, `node <scripts>/lifecycle-detect.mjs <project> --stamp-created "<project>/PROJECT.md" --kind project`, so the writers that follow don't read it as a user edit. Then refresh the hot section (`hot-section.mjs candidates` → compose 5–7 plain lines → `hot-section.mjs apply --file`), skipping when the existing one still describes current truth.
+
+Last, whether or not you rendered, keep `PROJECT.md` within size. Long list entries move word for word to `PROJECT-ARCHIVE.md` and a short line stays:
+
+```bash
+node <scripts>/fit-page.mjs <project> --apply
+```
+
+A `refused` line means the page was left as it was; name it in your closing line. Never ask the user to trim the page.
 
 Record op `render-project-md`.
 
@@ -90,6 +98,12 @@ Record op `session-summary`.
 ## Step 5 — Harness memory refresh (cheap, Claude Code only)
 
 On Claude Code: run `node <scripts>/generate-memory-index.mjs <project>/_memories --memory-md ~/.claude/projects/<mapped-root>/memory/MEMORY.md --top 15`, where `<mapped-root>` is the slug of the git worktree root (the cwd when the project isn't in a repo) — that's the folder the harness actually injects; the system prompt's "persistent, file-based memory system at …" line names it. A project inside a larger repository (a home-directory repo) shares that file with its siblings, and the script skips the priority block there on its own with a one-line reason — expected, not a failure. Add this session's one-line entry to "Recent activity", drop pointers to anything retired, keep MEMORY.md under 200 lines. The script also removes any leftover visibility-canary line from MEMORY.md; CORE no longer writes one.
+
+Then, on Claude Code, keep that file within the harness's load size. Long entries move word for word to `archive/MEMORY-ARCHIVE.md` beside it; never ask the user to trim it:
+
+```bash
+node <scripts>/fit-page.mjs --memory-md ~/.claude/projects/<mapped-root>/memory/MEMORY.md --apply
+```
 
 On Codex: no harness-memory writes (explicit-save only) — confirm the facts are in `_memories/` and the summary from Step 4, and say so in one line.
 
@@ -121,7 +135,7 @@ Close in plain voice, naming anything skipped or failed:
 
 | Old close work | Where it runs now |
 |---|---|
-| Index regen, ghost reporting, cap checks, decoration, demotion, compaction, validation, bitemporal stamps, boundary audit | `/process-memory` |
+| Index regen, ghost reporting, cap checks, decoration, demotion, compaction, validation, bitemporal stamps, boundary audit | `/process-memory` (the size guard `fit-page.mjs` also runs at close) |
 | Back-fill of auto-closed sessions' memory processing | `/process-memory` (backfill-memory list/mark) |
 | Turn classification, rollups, detectors, calibration, retrieval-quality/skip analysis, capability drift | `/metrics` |
 | Session perspective critique (overconfidence, smuggling, contradiction) | `/refocus` |
