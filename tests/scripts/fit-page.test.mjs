@@ -265,6 +265,7 @@ test('holds, limits and waits are recognised however they are worded', () => {
     'No replies yet.', 'The slice is explained and undecided.', 'Ask first.', 'It waits on the other seat.',
     'Never merge it.', 'Held at that commit.', 'The release is blocked.', 'Do this unless the disk is full.',
     'The reviewer must run it.', 'Moving computers is not the goal.', 'At most twenty sessions.',
+    "What follows is the owner's call.", 'It is up to the owner.',
   ]) assert.ok(HOLD_RULE.test(s), `missed: ${s}`);
   for (const s of [
     'The suite passed on both machines.', 'The page was rebuilt that evening.', 'Notable changes are listed.',

@@ -57,6 +57,7 @@ export const MIN_SAVING_BYTES = 60;
 export const HOLD_RULE = new RegExp(String.raw`\b(?:` + [
   String.raw`never|not|nothing|none|neither|nor|no|cannot|\w+n['’]t|without|except|only`,
   'until|unless|yet',
+  String.raw`\w+['’]s (?:call|decision)|up to (?:him|her|them|the (?:owner|user))|decides`,
   String.raw`paus(?:e|es|ed|ing)|holds?|holding|held|block(?:s|ed|er|ers|ing)?|pending|defer(?:s|red|ring)?|parked|frozen|freeze|stop(?:s|ped|ping)?`,
   String.raw`wait(?:s|ed|ing)?|await(?:s|ed|ing)?|need(?:s|ed|ing)?|require(?:s|d|ment|ments)?|must|owe[sd]?|undecided|unanswered|open`,
   String.raw`approv(?:al|e|es|ed|ing)|a yes|sign-?off|go-ahead|permission|ask(?:s)? (?:first|before)`,
