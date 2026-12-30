@@ -876,13 +876,15 @@ test('purge reports a lock that would not release as a failure, keeps the honest
 
 test('graph-walk: a regular store walks to its neighbour; a store or seed that is a link is refused before the seed is probed, and no outside unit is returned', async (t) => {
   const GW = join(CORE, 'scripts/graph-walk.mjs');
+  // The walk scores by recency, so it is run as of the day after the fixture's dates.
+  const AT = ['--today', '2026-10-02'];
   const u = (id, edge) => `---\nid: ${id}\ntype: decision\nstatus: active\ncreated: 2026-10-01\nupdated: 2026-10-01\ntopics: [w]\nsources: [PROJECT.md]\n${edge ? `edges:\n  - { type: depends-on, target: ${edge} }\n` : ''}---\n${id} body.\n`;
   const fill = (dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'dc-1-seed.md'), u('dc-1-seed', 'dc-2-neighbour')); writeFileSync(join(dir, 'dc-2-neighbour.md'), u('dc-2-neighbour')); };
   await t.test('control: a regular store returns the neighbour', () => {
     const ok = project({ withUnits: false });
     try {
       fill(join(ok.root, '_memories'));
-      const r = confined(ok.root, [GW, join(ok.root, '_memories', 'dc-1-seed.md'), '--memories', join(ok.root, '_memories')]);
+      const r = confined(ok.root, [GW, join(ok.root, '_memories', 'dc-1-seed.md'), '--memories', join(ok.root, '_memories'), ...AT]);
       assert.equal(r.status, 0, r.stderr);
       assert.match(r.stdout, /dc-2-neighbour/, 'control: the regular store returns the neighbour');
       assert.deepEqual(r.violations, []);
@@ -893,12 +895,12 @@ test('graph-walk: a regular store walks to its neighbour; a store or seed that i
     try {
       const out = join(a.base, 'outside-store'); fill(out);
       linkFolder(out, join(a.root, '_memories'));
-      const r = confined(a.root, [GW, join(a.root, '_memories', 'dc-1-seed.md'), '--memories', join(a.root, '_memories')]);
+      const r = confined(a.root, [GW, join(a.root, '_memories', 'dc-1-seed.md'), '--memories', join(a.root, '_memories'), ...AT]);
       assert.equal(r.status, 3);
       assert.match(r.stderr, /refused: .*is a link/);
       assert.doesNotMatch(r.stdout, /dc-2-neighbour/);
       assert.deepEqual(r.violations, [], 'refused before the seed was probed');
-      const d = confined(a.root, [GW, join(a.root, '_memories', 'dc-1-seed.md')]);
+      const d = confined(a.root, [GW, join(a.root, '_memories', 'dc-1-seed.md'), ...AT]);
       assert.equal(d.status, 3, 'the same when the store is taken from the seed path');
       assert.deepEqual(d.violations, []);
     } finally { a.cleanup(); }
@@ -909,7 +911,7 @@ test('graph-walk: a regular store walks to its neighbour; a store or seed that i
       const out = join(b.base, 'outside-store'); fill(out);
       mkdirSync(join(b.root, '_memories')); writeFileSync(join(b.root, '_memories', 'dc-2-neighbour.md'), u('dc-2-neighbour'));
       linkFile(join(out, 'dc-1-seed.md'), join(b.root, '_memories', 'dc-1-seed.md'));
-      const r = confined(b.root, [GW, join(b.root, '_memories', 'dc-1-seed.md'), '--memories', join(b.root, '_memories')]);
+      const r = confined(b.root, [GW, join(b.root, '_memories', 'dc-1-seed.md'), '--memories', join(b.root, '_memories'), ...AT]);
       assert.equal(r.status, 3, 'a linked seed is refused too');
       assert.deepEqual(r.violations, []);
     } finally { b.cleanup(); }
