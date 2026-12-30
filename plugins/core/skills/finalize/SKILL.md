@@ -70,7 +70,7 @@ Last, whether or not you rendered, keep `PROJECT.md` within size. Long list entr
 node <scripts>/fit-page.mjs <project> --apply
 ```
 
-A `refused` line means the page was left as it was; name it in your closing line. Never ask the user to trim the page.
+A `refused` line means the page was left as it was; name it in your closing line. Never ask the user to trim the page. If either size command in this close says a page is still over budget, finish that yourself the way `/process-memory` Step 5 describes.
 
 Record op `render-project-md`.
 

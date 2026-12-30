@@ -382,7 +382,7 @@ export function main(argv) {
   const verb = r.status === 'dry-run' ? 'would move' : 'moved';
   process.stdout.write(`${name}: ${r.before} -> ${r.after} bytes; ${verb} ${r.moves.length} entries to ${archive} (budget ${r.budget}, target ${r.target}).\n`);
   if (r.after > r.budget) {
-    process.stdout.write(`${name} is still over budget: what remains is headings, prose, protected sections and entries too short to move.\n`);
+    process.stdout.write(`${name} is still over budget: what remains is headings, prose, protected sections and entries too short to move. Shorten the rest yourself as /process-memory Step 5 describes; do not ask the user to trim it.\n`);
   }
   if (r.attribution) {
     process.stderr.write(`fit-page: WROTE PROJECT.md but the authorship stamp failed (${r.attribution.outcome}: ${r.attribution.reason}); recovery is required before the next write.\n`);
